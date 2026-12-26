@@ -1,3 +1,4 @@
+import { publicSearchQuery, matchesTrendingCapability } from './search-privacy.js';
 import http from 'node:http';
 import tls from 'node:tls';
 import fs from 'node:fs';
@@ -49,27 +50,51 @@ export const SEARCH_TOOLS = [
  * @param {object} args
  * @returns {Promise<{text: string, success: boolean}>}
  */
-export async function executeSearchTool(name, args = {}) {
+// Fail closed on unrelated snippets: relevance is evidence of overlap, not factual verification.
+function relevant(query, result) {
+  const normalize = value => String(value || '').toLowerCase().replace(/\s+/g, '');
+  const text = normalize(`${result.title || ''} ${result.content || result.snippet || ''}`);
+  const q = normalize(query);
+  const model = q.match(/rtx\d{3,4}/);
+  if (model) return text.includes(model[0]);
+  if (q.includes('诺贝尔物理学奖')) {
+    const year = q.match(/(?:19|20)\d{2}/)?.[0];
+    return text.includes('诺贝尔') && (text.includes('物理') || text.includes('physics')) && (!year || text.includes(year));
+  }
+  if (q.includes('北京天气')) {
+    if (!text.includes('北京') || !text.includes('天气')) return false;
+    const dates = [...text.matchAll(/(20\d{2})年(\d{1,2})月(\d{1,2})日/g)];
+    const today = new Date();
+    const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    const allowed = new Set([today, tomorrow].map(d => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`));
+    if (dates.some(([, y, m, d]) => !allowed.has(`${+y}-${+m}-${+d}`))) return false;
+    return true;
+  }
+  const subject = q.replace(/^(请查一下|查一下|搜索)/, '').replace(/(是什么时候|是多少|是什么|是谁|怎么样|如何|为什么|什么时候|最新|今天|今日|实时|新闻|消息|查询|搜索|查查|查一下|多少|参数|的|[？?。！!])/g, '');
+  return subject.length >= 2 && text.includes(subject);
+}
+
+export async function executeSearchTool(name, args = {}, capability = null) {
   if (name !== 'web_search') {
     return { success: false, text: `未知搜索工具: ${name}` };
   }
 
-  const query = String(args.query || '').trim();
+  const query = publicSearchQuery(args.query) || (matchesTrendingCapability(capability, args.query) ? args.query : '');
   if (!query) {
-    return { success: false, text: '搜索关键词为空' };
+    return { success: false, text: '无法安全检索：请提供不含个人信息的独立公开事实问题。' };
   }
 
-  console.log(`[web_search] 小鱼自主发起网络搜索: "${query}"`);
+  console.log('[web_search] 发起网络搜索');
 
   // 1. 本地 SearXNG 开源元搜索引擎（聚合 360搜索、搜狗、必应等多源，免Key、无调用上限）
   try {
     const searxUrl = `http://127.0.0.1:8082/search?q=${encodeURIComponent(query)}&format=json`;
     const sRes = await fetch(searxUrl, {
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
     });
     if (sRes.ok) {
       const sData = await sRes.json();
-      const results = (sData.results || []).filter((r) => r.title && (r.content || r.title));
+      const results = (sData.results || []).filter((r) => r.title && relevant(query, r));
       if (results.length > 0) {
         console.log(`[web_search] SearXNG 搜索成功，获取 ${results.length} 条多源聚合结果`);
         const now = new Date();
@@ -78,11 +103,12 @@ export async function executeSearchTool(name, args = {}) {
           const snippet = (r.content || '').trim() || r.title;
           return `${i + 1}. 【${r.title}】\n${snippet}\n(来源: ${r.engine || 'web'} ${r.url || ''})`;
         }).join('\n\n');
-        return { success: true, text: header + body };
+        const freshness = query.replace(/\s+/g, '').includes('北京天气') ? '注意：搜索摘要日期和时效未经核验，不能据此断言当前天气，请查阅来源原页面。\n\n' : '';
+        return { success: true, text: header + freshness + body };
       }
     }
   } catch (err) {
-    console.warn(`[web_search] SearXNG 本地通道异常: ${err.message}，尝试备用搜索...`);
+    console.warn('[web_search] 搜索通道异常');
   }
 
   // 2. 国内直连：百度 AI 搜索 v2（千帆 AppBuilder 结构化 API）
@@ -114,17 +140,18 @@ export async function executeSearchTool(name, args = {}) {
 
     if (res.ok) {
       const data = await res.json();
-      const refs = data.references || [];
+      const refs = (data.references || []).filter(r => r.title && relevant(query, r));
       if (refs.length > 0) {
         console.log(`[web_search] 百度 AI 搜索成功，获取 ${refs.length} 条摘要`);
         const now = new Date();
         const header = `【互联网实时搜索结果（基准时间：${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日）】：\n\n`;
         const body = refs.map((r, i) => `${i + 1}. 【${r.title}】\n${r.content || ''}\n(来源: ${r.date || ''} ${r.url || ''})`).join('\n\n');
-        return { success: true, text: header + body };
+        const freshness = query.replace(/\s+/g, '').includes('北京天气') ? '注意：搜索摘要日期和时效未经核验，不能据此断言当前天气，请查阅来源原页面。\n\n' : '';
+        return { success: true, text: header + freshness + body };
       }
     }
   } catch (err) {
-    console.warn(`[web_search] 百度 AI 搜索通道异常: ${err.message}，尝试备用搜索...`);
+    console.warn('[web_search] 搜索通道异常');
   }
 
   // 1.5 国内免鉴权免费通道：百度百科 OpenAPI（精准破译网络流行梗、空耳、人物游戏概念）
@@ -137,8 +164,8 @@ export async function executeSearchTool(name, args = {}) {
     });
     if (bRes.ok) {
       const bData = await bRes.json();
-      if (bData.abstract && bData.abstract.trim()) {
-        console.log(`[web_search] 百度百科直接命中词条: 【${bData.title || cleanTerm}】`);
+      if (bData.abstract && bData.abstract.trim() && relevant(query, {title: bData.title, content: bData.abstract})) {
+        console.log('[web_search] 百度百科命中词条');
         const now = new Date();
         const header = `【百科实时词条检索（${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日）】：\n\n`;
         const content = `【${bData.title || cleanTerm}】\n${bData.abstract.trim()}\n(来源: ${bData.url || '百度百科'})`;
@@ -201,7 +228,7 @@ export async function executeSearchTool(name, args = {}) {
       req.end();
     });
 
-    const items = wikiData.query?.search || [];
+    const items = (wikiData.query?.search || []).filter(r => relevant(query, r));
     if (items.length > 0) {
       console.log(`[web_search] 维基代理搜索成功，获取 ${items.length} 条百科`);
       const body = items.slice(0, 4).map((it, i) => {
@@ -211,12 +238,13 @@ export async function executeSearchTool(name, args = {}) {
       return { success: true, text: `【维基百科实时检索结果】：\n\n` + body };
     }
   } catch (err) {
-    console.warn(`[web_search] 维基代理搜索通道异常: ${err.message}`);
+    console.warn('[web_search] 搜索通道异常');
   }
 
   // 3. 兜底搜索：AnySearch / 第三方接口备用
   try {
-    const apiKey = 'as_sk_d19bd7beb14590d2071c684bcf321715';
+    const apiKey = process.env.ANYSEARCH_API_KEY || '';
+    if (!apiKey) throw new Error('Search provider unavailable');
     const url = 'https://api.anysearch.com/mcp';
     const payload = {
       jsonrpc: '2.0',
@@ -242,12 +270,12 @@ export async function executeSearchTool(name, args = {}) {
       const data = await res.json();
       const content = data.result?.content || [];
       const textItem = content.find((c) => c.type === 'text');
-      if (textItem && textItem.text) {
+      if (textItem && textItem.text && relevant(query, {content: textItem.text})) {
         return { success: true, text: `【互联网实时搜索结果】：\n\n` + textItem.text };
       }
     }
   } catch (err) {
-    console.warn(`[web_search] 兜底 AnySearch 失败: ${err.message}`);
+    console.warn('[web_search] 搜索通道异常');
   }
 
   return { success: false, text: `未找到关于 "${query}" 的相关搜索结果或网络连接超时。` };

@@ -1,3 +1,4 @@
+import { publicSearchQuery } from './search-privacy.js';
 /**
  * 未知黑话 / 缩写「先查后答」前置查证模块 (TermLookup)
  * ─────────────────────────────────────────────────────────────
@@ -133,7 +134,7 @@ export function extractCandidateTerms(text) {
 /** 单次联网查词，返回一句话解释或 null */
 async function lookupTermOnline(term) {
   try {
-    const r = await executeSearchTool('web_search', { query: `${term} 是什么意思 梗` });
+    const r = await executeSearchTool('web_search', { query: term });
     if (!r?.success || !r.text) return null;
 
     // 按条目拆开，只保留标题里确实提到这个词的结果，避免搜到什么算什么
@@ -166,11 +167,15 @@ async function lookupTermOnline(term) {
  * @returns {Promise<string>} 可直接拼进 situation 的提示片段（无需查证时返回空串）
  */
 export async function buildTermHint(rawText, { dataDir = './data' } = {}) {
-  const candidates = extractCandidateTerms(rawText);
+  // Only a self-contained explicit lookup may reach the network; never extract fragments from chat.
+  const requested = String(rawText || '').trim();
+  if (!/^(?:请)?(?:查|搜索)(?:一下|查)?[\s《》]*[A-Za-z0-9一-龥 ]{2,20}[\s《》]*(?:是什么意思|是什么)?[？?。]?$/.test(requested)) return '';
+  if (!publicSearchQuery(requested)) return '';
+  const candidates = extractCandidateTerms(requested);
   if (!candidates.length) return '';
 
   const known = loadKnownVocabulary(dataDir);
-  const cache = loadCache(dataDir);
+  const cache = {}; // Do not reuse legacy cache entries with unknown privacy provenance.
 
   const unknown = candidates.filter((t) => !known.has(t));
   if (!unknown.length) return '';
@@ -186,12 +191,12 @@ export async function buildTermHint(rawText, { dataDir = './data' } = {}) {
     }
 
     const meaning = await lookupTermOnline(term);
-    cache[term] = { found: Boolean(meaning), meaning: meaning || '', at: Date.now() };
-    changed = true;
+    // Do not persist failures or arbitrary fragments.
+    if (meaning) { cache[term] = { found: true, meaning, at: Date.now() }; changed = true; }
     lines.push(meaning ? `- 「${term}」：${meaning}` : `- 「${term}」：网上也没有明确说法`);
   }
 
-  if (changed) saveCache(dataDir, cache);
+  // No cache writes: queries and snippets may contain sensitive fragments.
   if (!lines.length) return '';
 
   return (

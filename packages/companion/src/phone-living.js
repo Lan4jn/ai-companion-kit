@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getAdbTarget } from './phone-tools.js';
+import { phoneMutex, assertPhoneLock } from './phone-mutex.js';
 import { setRoomState } from './virtual-room.js';
 
 const execFileAsync = promisify(execFile);
@@ -57,9 +58,11 @@ const state = {
  * 执行静默 ADB 命令
  */
 async function silentAdb(args, timeout = 15000) {
+  assertPhoneLock();
   try {
     const target = await getAdbTarget();
     const full = target ? ['-s', target, ...args] : args;
+    assertPhoneLock();
     const { stdout } = await execFileAsync('adb', full, { timeout });
     return String(stdout || '');
   } catch {
@@ -91,6 +94,7 @@ async function detectForegroundApp() {
  * 启动指定应用
  */
 async function launchApp(appName) {
+  if (appName === 'hongguo') return;
   const pkg = APPS[appName];
   if (!pkg) return;
   await silentShell(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`);
@@ -113,7 +117,7 @@ async function recordClip(seconds = 12) {
     await silentShell(`screenrecord --time-limit ${sec} --bit-rate 2000000 ${remote}`, (sec + 15) * 1000);
     await silentAdb(['pull', remote, local], 60000);
     // 顺手删掉手机上的临时文件，别占她存储
-    silentShell(`rm -f ${remote}`, 8000).catch(() => {});
+    await silentShell(`rm -f ${remote}`, 8000).catch(() => {});
     if (!fs.existsSync(local) || fs.statSync(local).size < 1024) {
       try { fs.unlinkSync(local); } catch (e) {}
       return null;
@@ -163,15 +167,14 @@ function decideNextImpulse() {
     return 'afk';
   }
 
-  // 3. 其它时候：随机被某个 App 吸引（空闲时间特别爱看番茄爽文和红果短剧）
-  const allApps = ['douyin', 'bilibili', 'mota', 'music', 'taptap', 'fanqie', 'hongguo'];
+  // 3. 其它时候：随机被某个 App 吸引；红果暂停，不加入自主选择。
+  const allApps = ['douyin', 'bilibili', 'mota', 'music', 'taptap', 'fanqie'];
   const pool = allApps.filter(a => a !== state.currentApp);
 
-  // 加权偏好：番茄小说和红果短剧是空闲摸鱼的最爱，短视频次之
+  // 加权偏好：番茄小说和短视频。
   const weighted = [
     ...pool,
     'fanqie', 'fanqie', 'fanqie',
-    'hongguo', 'hongguo', 'hongguo',
     'douyin', 'douyin',
     'mota',
     'bilibili'
@@ -551,7 +554,9 @@ export function startPhoneLiving(memory = null) {
     if (!isDaemonRunning) return;
     let waitMs = 25000;
     try {
-      waitMs = await stepAutonomousAction();
+      await phoneMutex.tryBackground(async () => {
+        waitMs = await stepAutonomousAction();
+      });
     } catch (e) {
       waitMs = 30000;
     }

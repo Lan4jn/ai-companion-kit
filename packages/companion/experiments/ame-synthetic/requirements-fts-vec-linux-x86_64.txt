@@ -1,0 +1,4 @@
+# Experimental AME FTS + sqlite-vec slice, Linux x86_64 only; NOT a full AME install.
+# sentence-transformers and its required transitive dependencies are deliberately absent.
+agent-memory-engine==0.2.1 --hash=sha256:8e343b6da0056b8476d7166ba6d0eafb4fe4c7353a30be8a0e32b052051fec12
+sqlite-vec==0.1.9 --hash=sha256:1515727990b49e79bcaf75fdee2ffc7d461f8b66905013231251f1c8938e7786

@@ -14,6 +14,9 @@ let timer = null;
 let running = false;
 let ctx = null;
 let lastSpokeAt = 0;
+let generation = 0;
+let active = null;
+let stopping = null;
 
 function inActiveHours(h, start, end) {
   if (start === end) return true;
@@ -25,8 +28,8 @@ function pickGap(minGapMs, maxGapMs) {
   return minGapMs + Math.random() * Math.max(1, maxGapMs - minGapMs);
 }
 
-async function thinkOnce() {
-  const { brain, memory, bot, human, ownerId, key, minGapMs } = ctx;
+async function thinkOnce(context, isCurrent) {
+  const { brain, memory, bot, human, ownerId, key, minGapMs } = context;
 
   // 1. 检查真实私聊记录：如果最近 minGapMs 内刚刚聊过天，坚决不打扰！
   try {
@@ -94,6 +97,7 @@ async function thinkOnce() {
     return;
   }
 
+  if (!isCurrent()) return;
   const raw = String(out?.text || '').trim();
   const m = raw.match(/\{[\s\S]*\}/);
   if (!m) {
@@ -125,7 +129,11 @@ async function thinkOnce() {
         message: text,
         situation: j.why || (isOwnerBusy ? '老爸在忙工作，小鱼在房里无聊主动找阿姨' : '小鱼一个人待着主动找阿姨')
       });
-      if (res && res.reply) {
+      if (res?.status !== 'ok') {
+        console.warn('[主动] 阿姨通道未确认回复，投递状态未知，不重试');
+        return { unknown: res?.outcome === 'unknown' };
+      }
+      if (res.reply) {
         console.log(`[主动] 阿姨回复了小鱼：${res.reply.slice(0, 60)}...`);
         if (memory && typeof memory.logDiary === 'function') {
           memory.logDiary({
@@ -137,7 +145,8 @@ async function thinkOnce() {
         }
       }
     } catch (e) {
-      console.warn('[主动] 找阿姨失败:', e.message);
+      console.warn('[主动] 找阿姨失败，投递状态未知:', e.message);
+      return { unknown: true };
     }
     return;
   }
@@ -154,23 +163,53 @@ async function thinkOnce() {
     return;
   }
 
+  const guardEntry = loopGuard.state.get(key)?.at(-1);
+  const delivered = [];
+  let unknown = false;
+  let sending = false;
+  const send = async (message) => {
+    if (!isCurrent()) throw new Error('主动消息已停止');
+    if (unknown || sending) throw new Error('发送结果未确认，禁止再次发送');
+    sending = true;
+    let result;
+    try { result = await bot.send(key, message); } finally { sending = false; }
+    if (result?.outcome === 'unknown') unknown = true;
+    if (result?.ok === false || result?.blocked === true) {
+      throw new Error(result.error || result.reason || '消息未发送');
+    }
+    delivered.push(message);
+    return result;
+  };
+
   try {
     if (human && typeof human.say === 'function') {
       await human.say(text, {
-        setTyping: (on) => bot.setTyping ? bot.setTyping(key, on) : null,
-        send: (m) => bot.send(key, m),
+        setTyping: (on) => isCurrent() && bot.setTyping ? bot.setTyping(key, on) : null,
+        send,
       });
     } else {
-      await bot.send(key, text);
+      await send(text);
     }
-    lastSpokeAt = Date.now();
-    console.log(`[主动] 主动找老爸：${text.slice(0, 50)}`);
-    try {
-      memory.logTurn({ where: key, who: '小鱼', text, reply: '' });
-    } catch (e) {}
   } catch (e) {
     console.log('[主动] 发送失败: ' + (e?.message || e));
   }
+
+  if (!delivered.length) {
+    // check() 已预先入队；只撤销本次条目，避免误删并发消息。
+    const entries = loopGuard.state.get(key);
+    const index = entries?.indexOf(guardEntry) ?? -1;
+    if (index >= 0 && !unknown) entries.splice(index, 1);
+    if (unknown) console.warn('[主动] 发送结果未知，不重试');
+    return { unknown };
+  }
+
+  lastSpokeAt = Date.now();
+  const sentText = delivered.join('');
+  console.log(`[主动] 主动找老爸：${sentText.slice(0, 50)}`);
+  try {
+    memory.logTurn({ where: key, who: '小鱼', text: sentText, reply: '' });
+  } catch (e) {}
+  return { unknown };
 }
 
 /**
@@ -200,7 +239,7 @@ export function startProactive({
   dailyMax = 4,
   initialDelayMs = 6 * 60e3,
 } = {}) {
-  if (running) return;
+  if (running || active) return;
   if (!brain || !memory || !bot || !ownerId) {
     console.log('[主动] 参数不全，没启动');
     return;
@@ -208,12 +247,15 @@ export function startProactive({
 
   running = true;
   ctx = { brain, memory, bot, human, ownerId: String(ownerId), key: `private:${ownerId}`, minGapMs };
+  const context = ctx;
+  const myGeneration = ++generation;
+  const isCurrent = () => running && generation === myGeneration;
 
   let dayKey = '';
   let dayCount = 0;
 
   const loop = async () => {
-    if (!running) return;
+    if (!isCurrent()) return;
     const now = new Date();
     const today = now.toISOString().slice(0, 10);
     if (dayKey !== today) {
@@ -223,36 +265,58 @@ export function startProactive({
 
     // 1点 ~ 9点之间绝对安静（不主动找老爸说话）
     if (!inActiveHours(now.getHours(), activeStart, activeEnd)) {
-      if (running) timer = setTimeout(loop, 20 * 60e3);
+      if (isCurrent()) timer = setTimeout(run, 20 * 60e3);
       return;
     }
 
     // 不设死板上限，小鱼想说就说，不想说就安静待着
     if (dailyMax > 0 && dayCount >= dailyMax) {
       console.log(`[主动] 今天已经主动找过 ${dayCount} 次，先歇会儿`);
-      if (running) timer = setTimeout(loop, 60 * 60e3);
+      if (isCurrent()) timer = setTimeout(run, 60 * 60e3);
       return;
     }
 
     const before = lastSpokeAt;
-    await thinkOnce();
+    const result = await thinkOnce(context, isCurrent);
     if (lastSpokeAt !== before) dayCount += 1;
 
-    if (!running) return;
+    if (!isCurrent()) return result;
     const gap = pickGap(minGapMs, maxGapMs);
-    timer = setTimeout(loop, gap);
+    timer = setTimeout(run, gap);
   };
 
-  timer = setTimeout(loop, Math.max(0, Number(initialDelayMs) || 0));
+  const run = () => {
+    if (!isCurrent()) return;
+    const work = loop();
+    active = work;
+    work.then(() => { if (active === work) active = null; }, () => { if (active === work) active = null; });
+    return work;
+  };
+  timer = setTimeout(run, Math.max(0, Number(initialDelayMs) || 0));
   console.log(
     `[主动] 小鱼自主交流系统已启动（作息 ${activeStart}:00-${activeEnd}:00 活跃，1:00-9:00 静音，无死板次数上限）`
   );
 }
 
-export function stopProactive() {
+export function stopProactive({ timeoutMs = 10000 } = {}) {
   running = false;
+  generation++;
   if (timer) clearTimeout(timer);
   timer = null;
+  if (stopping) return stopping;
+  if (!active) return Promise.resolve();
+  const work = active;
+  const drain = new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => reject(new Error('主动消息排空超时，投递状态未知')), Math.max(0, timeoutMs));
+    work.then(result => {
+      clearTimeout(deadline);
+      if (result?.unknown) reject(new Error('主动消息投递状态未知'));
+      else resolve();
+    }, error => { clearTimeout(deadline); reject(error); });
+  });
+  stopping = drain;
+  drain.then(() => { if (stopping === drain) stopping = null; }, () => { if (stopping === drain) stopping = null; });
+  return drain;
 }
 
 export function getProactiveStatus() {

@@ -36,6 +36,8 @@ export function initGroupBridge({ bot, human = null, dataDir = './data', limits 
     dayKey: '',
     nextAt: 0,
     timer: null,
+    sending: false,
+    storageFailed: false,
   };
   loadQueue();
   return bridge;
@@ -55,23 +57,32 @@ function loadQueue() {
     if (!fs.existsSync(queueFile())) return;
     const j = JSON.parse(fs.readFileSync(queueFile(), 'utf8'));
     bridge.queue = Array.isArray(j.pending) ? j.pending : [];
+    // 进程可能在发包后、确认落盘前退出；不能自动重发。
+    for (const item of bridge.queue) if (item.deliveryState === 'inflight') item.deliveryState = 'unknown';
     bridge.sentToday = j.sentToday || {};
     bridge.dayKey = j.dayKey || todayKey();
   } catch (e) {
+    bridge.storageFailed = true;
     console.warn('[群桥] 队列读取失败：' + e.message);
   }
 }
 
 function saveQueue() {
+  if (bridge.storageFailed) return false;
+  const tmp = queueFile() + '.tmp';
   try {
     fs.mkdirSync(bridge.dataDir, { recursive: true });
-    fs.writeFileSync(queueFile(), JSON.stringify({
+    fs.writeFileSync(tmp, JSON.stringify({
       pending: bridge.queue,
       sentToday: bridge.sentToday,
       dayKey: bridge.dayKey,
     }, null, 1));
+    fs.renameSync(tmp, queueFile());
+    return true;
   } catch (e) {
-    console.warn('[群桥] 队列写入失败：' + e.message);
+    bridge.storageFailed = true;
+    console.warn('[群桥] 队列写入失败，停止出队：' + e.message);
+    return false;
   }
 }
 
@@ -146,23 +157,37 @@ export function enqueueGroupMessage({ groupId, text, atQq } = {}) {
 
   const at = atQq ? `[CQ:at,qq=${String(atQq).replace(/\D/g, '')}] ` : '';
   bridge.queue.push({ gid, text: at + body, queuedAt: Date.now() });
-  saveQueue();
+  if (!saveQueue()) return { status: 'error', message: '队列持久化失败，出队已停止' };
   return {
     status: 'ok',
     message: `已排在队里，过一会儿会发到群 ${gid}（前面还有 ${bridge.queue.length - 1} 条）`,
   };
 }
 
+export function stopOutboxWorker() {
+  if (!bridge) return;
+  clearInterval(bridge.timer);
+  bridge.timer = null;
+  return bridge.activeTick;
+}
+
+function runTick() {
+  if (bridge.activeTick) return;
+  const operation = tick();
+  bridge.activeTick = operation;
+  operation.finally(() => { if (bridge?.activeTick === operation) bridge.activeTick = null; }).catch(() => {});
+}
+
 /** 后台出队：随机间隔 + 每群每日上限 */
 export function startOutboxWorker() {
   if (!bridge || bridge.timer) return;
-  bridge.timer = setInterval(() => { tick().catch(() => {}); }, 3000);
-  tick().catch(() => {});
+  bridge.timer = setInterval(runTick, 3000);
+  runTick();
   console.log(`[群桥] 出队服务已启动（单次命令 ≤${bridge.limits.maxPerCommand} 条，每日兜底 ${bridge.limits.dailyPerGroup} 条/群）`);
 }
 
 async function tick() {
-  if (!bridge || !bridge.queue.length) return;
+  if (!bridge || !bridge.queue.length || bridge.sending || bridge.storageFailed) return;
 
   const k = todayKey();
   if (bridge.dayKey !== k) {
@@ -174,38 +199,76 @@ async function tick() {
   const now = Date.now();
   if (now < bridge.nextAt) return;
 
-  const item = bridge.queue[0];
+  const blockedGroups = new Set();
+  const index = bridge.queue.findIndex(entry => {
+    if (entry.deliveryState === 'unknown' || entry.deliveryState === 'permanent' || entry.deliveryState === 'inflight') {
+      blockedGroups.add(entry.gid);
+      return false;
+    }
+    return !blockedGroups.has(entry.gid);
+  });
+  if (index < 0) return;
+  const item = bridge.queue[index];
   const sent = bridge.sentToday[item.gid] || 0;
+  if (item.deliveryState === 'confirmed') {
+    bridge.queue.splice(index, 1);
+    bridge.sentToday[item.gid] = sent + 1;
+    saveQueue();
+    return;
+  }
   if (sent >= bridge.limits.dailyPerGroup) {
-    bridge.queue.shift();
+    bridge.queue.splice(index, 1);
     saveQueue();
     console.log(`[群桥] 群 ${item.gid} 今日额度已满，丢弃 1 条`);
     return;
   }
 
-  bridge.queue.shift();
+  bridge.sending = true;
   const key = `group:${item.gid}`;
+  // 先持久化发送中；若进程中断或结果落盘失败，重启后视为未知。
+  const sendPart = async (message) => {
+    item.deliveryState = 'inflight';
+    if (!saveQueue()) throw new Error('无法持久化发送状态');
+    let result;
+    try { result = await bridge.bot.send(key, message); }
+    catch (e) { result = { ok: false, outcome: 'unknown', error: String(e?.message || e) }; }
+    if (result?.ok === true && result?.blocked !== true) {
+      if (item.parts) item.parts.shift();
+      item.deliveryState = !item.parts || !item.parts.length ? 'confirmed' : 'retry';
+    } else {
+      item.deliveryState = result?.outcome === 'unknown' || result?.ok !== false && result?.blocked !== true
+        ? 'unknown' : result?.outcome === 'permanent' || result?.blocked === true ? 'permanent' : 'retry';
+    }
+    if (!saveQueue()) throw new Error('无法持久化发送结果');
+    return result?.ok === true && result?.blocked !== true ? result : { ok: false, error: result?.error || result?.reason || '发送结果未知' };
+  };
   try {
     if (bridge.human) {
-      // 复用项目自带发送器：拆气泡、打字停顿、拟人节奏
-      const r = await bridge.human.say(item.text, {
+      if (!item.parts) {
+        item.parts = bridge.human.split(item.text);
+        if (!saveQueue()) throw new Error('无法持久化分段');
+      }
+      const r = await bridge.human.say(item.parts, {
         setTyping: (on) => bridge.bot.setTyping(key, on),
-        send: (m) => bridge.bot.send(key, m),
+        send: sendPart,
       });
-      console.log(`[群桥] 已发到群 ${item.gid}（${r.sent} 条）：${item.text.slice(0, 40)}`);
+      if (r.ok === false) throw new Error(r.error || '发送返回失败');
+      if (item.parts.length) throw new Error('仍有未发送的消息');
     } else {
-      const r = await bridge.bot.send(key, item.text);
-      console.log(`[群桥] 已发到群 ${item.gid}：${item.text.slice(0, 40)}`);
-      if (r && r.ok === false) console.warn('[群桥] 发送返回失败：' + (r.error || 'unknown'));
+      const r = await sendPart(item.text);
+      if (r.ok === false) throw new Error(r.error || '发送返回失败');
     }
+    bridge.queue.splice(index, 1);
     bridge.sentToday[item.gid] = sent + 1;
+    console.log(`[群桥] 已发到群 ${item.gid}：${item.text.slice(0, 40)}`);
   } catch (e) {
-    console.warn('[群桥] 发送异常：' + e.message);
+    console.warn('[群桥] 发送失败，保留队列：' + e.message);
+  } finally {
+    const gap = bridge.limits.minGapMs + Math.random() * Math.max(0, bridge.limits.maxGapMs - bridge.limits.minGapMs);
+    bridge.nextAt = Date.now() + gap;
+    bridge.sending = false;
+    saveQueue();
   }
-
-  const gap = bridge.limits.minGapMs + Math.random() * Math.max(0, bridge.limits.maxGapMs - bridge.limits.minGapMs);
-  bridge.nextAt = Date.now() + gap;
-  saveQueue();
 }
 
 export function getOutboxStatus() {
@@ -213,6 +276,12 @@ export function getOutboxStatus() {
   return {
     status: 'ok',
     pending: bridge.queue.length,
+    storageFailed: bridge.storageFailed,
+    deliveryStates: bridge.queue.reduce((counts, item) => {
+      const state = item.deliveryState || 'queued';
+      counts[state] = (counts[state] || 0) + 1;
+      return counts;
+    }, {}),
     sentToday: { ...bridge.sentToday },
     groups: [...bridge.bot.groupMembers.keys()],
   };

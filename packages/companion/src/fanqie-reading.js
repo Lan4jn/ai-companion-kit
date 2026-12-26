@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { assertPhoneLock } from './phone-mutex.js';
 const exec = promisify(execFile);
 
 export function parseReaderProgress(texts) {
@@ -22,7 +23,9 @@ export async function getReaderProgress(serial) {
  if (!serial || serial !== process.env.PHONE_SERIAL) throw new Error('未配置或不匹配专用设备');
  const {stdout:focus}=await exec('adb',['-s',serial,'shell','dumpsys','window'],{timeout:8000,maxBuffer:4*1024*1024});
  if (!focus.split('\n').some(x=>x.includes('mCurrentFocus') && /com\.dragon\.read\/[^\s]*ReaderActivity/.test(x))) return null;
- await exec('adb',['-s',serial,'shell','uiautomator','dump','/sdcard/window.xml'],{timeout:12000});
+ assertPhoneLock();
+ const {stdout:dump,stderr}=await exec('adb',['-s',serial,'shell','uiautomator','dump','/sdcard/window.xml'],{timeout:12000});
+ if (String(stderr||'').trim() || !/^UI hierchary dumped to: \/sdcard\/window\.xml\s*$/m.test(dump)) return null;
  const {stdout:xml}=await exec('adb',['-s',serial,'exec-out','cat','/sdcard/window.xml'],{timeout:8000,maxBuffer:4*1024*1024});
  const texts=[...xml.matchAll(/\btext="([^"]*)"/g)].map(m=>m[1].replace(/&quot;/g,'"').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>'));
  const {stdout:after}=await exec('adb',['-s',serial,'shell','dumpsys','window'],{timeout:8000,maxBuffer:4*1024*1024});

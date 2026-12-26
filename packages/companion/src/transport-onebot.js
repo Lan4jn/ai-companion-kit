@@ -11,16 +11,37 @@ import path from 'node:path';
 import { checkOutput, cleanAllToolArtifacts } from './safety.js';
 
 /** 从消息段里提取所有图片 URL / 本地文件路径（支持段对象与 CQ 码字符串） */
+function decodeCqValue(value) {
+  return String(value || '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#44;/g, ',')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']');
+}
+
 function extractImages(segs) {
+  const seen = new Set();
+  const push = (list, value) => {
+    const v = decodeCqValue(value);
+    if (!v) return;
+    // 同一张图在 url 与 file 两个字段里重复出现时只保留一份（按文件名对齐）
+    const isUrl = v.includes('://');
+    const base = v.split('/').pop().split('?')[0];
+    const key = isUrl ? base : `file:${base}`;
+    const other = isUrl ? `file:${base}` : base;
+    if (seen.has(key) || seen.has(other)) return;
+    seen.add(key);
+    list.push(v);
+  };
   if (!Array.isArray(segs)) {
     if (typeof segs === 'string') {
       const urls = [];
-      const urlMatches = segs.matchAll(/\[CQ:image,[^\]]*url=([^,\]]+)/g);
-      for (const m of urlMatches) urls.push(m[1]);
-      const fileMatches = segs.matchAll(/\[CQ:image,[^\]]*file=([^,\]]+)/g);
-      for (const m of fileMatches) {
-        if (!urls.includes(m[1])) urls.push(m[1]);
-      }
+      const urlMatches = segs.matchAll(/\[CQ:image,[^\]]*?url=([^,\]]+)/g);
+      for (const m of urlMatches) push(urls, m[1]);
+      const fileMatches = segs.matchAll(/\[CQ:image,[^\]]*?file=([^,\]]+)/g);
+      for (const m of fileMatches) push(urls, m[1]);
       return urls;
     }
     return [];
@@ -29,16 +50,14 @@ function extractImages(segs) {
   for (const s of segs) {
     if (!s) continue;
     if (s.type === 'image') {
-      const u = s.data?.url || s.data?.file;
-      if (u) urls.push(String(u));
+      push(urls, s.data?.url || s.data?.file);
     } else if (s.type === 'mface') {
-      const u = s.data?.url || s.data?.file;
-      if (u) urls.push(String(u));
+      push(urls, s.data?.url || s.data?.file);
     } else if (s.type === 'forward') {
       const subNodes = s.data?.content || s.data?.messages;
       if (Array.isArray(subNodes)) {
         for (const sub of subNodes) {
-          urls.push(...extractImages(sub.message || sub.content));
+          for (const u of extractImages(sub.message || sub.content)) push(urls, u);
         }
       }
     }
@@ -49,7 +68,18 @@ function extractImages(segs) {
 /** 把 OneBot 消息段数组拼成纯文本（递归支持嵌套转发） */
 function segsToText(segs, depth = 0, selfId = '', nameCache = null) {
   if (!segs) return '';
-  if (typeof segs === 'string') return segs.trim();
+  if (typeof segs === 'string') {
+    // CQ 字符串消息：解码实体、把 @ 换成昵称、去掉其余 CQ 码，避免原始码进模型上下文。
+    let s = decodeCqValue(segs);
+    if (selfId) s = s.replace(new RegExp(`\\[CQ:at,qq=${String(selfId)}[^\\]]*\\]`, 'g'), '[@小鱼]');
+    s = s.replace(/\[CQ:at,qq=all[^\]]*\]/g, '[@全体成员]');
+    s = s.replace(/\[CQ:at,qq=([^,\]]+)(?:,name=([^,\]]+))?[^\]]*\]/g, (_m, qq, name) => {
+      const nm = name || (nameCache ? nameCache.get(String(qq)) : '');
+      return nm ? `[@${nm}]` : `[@群友(QQ:${qq})]`;
+    });
+    s = s.replace(/\[CQ:[^\]]*\]/g, '');
+    return s.trim();
+  }
   if (!Array.isArray(segs)) return String(segs);
 
   const out = [];
@@ -173,11 +203,24 @@ function segsToText(segs, depth = 0, selfId = '', nameCache = null) {
   return out.join('').trim();
 }
 
-/** 从消息段里找引用 ID */
+/** 从消息段里找引用 ID（兼容 CQ 码字符串与消息段数组） */
 function findReply(segs) {
+  if (typeof segs === 'string') {
+    const m = segs.match(/\[CQ:reply,[^\]]*?id=([^,\]]+)/);
+    return m ? decodeCqValue(m[1]) : null;
+  }
   if (!Array.isArray(segs)) return null;
   for (const s of segs) if (s?.type === 'reply') return String(s.data?.id || '');
   return null;
+}
+
+const memoryMessageEvidence = new WeakMap();
+// Only messages created by the OneBot event parser can carry this capability.
+// Compare the security-relevant fields again because batching retains the object.
+export function isTrustedMemoryMessage(msg) {
+  const original = memoryMessageEvidence.get(msg);
+  if (!original) return false;
+  return original === JSON.stringify([msg.key, msg.isGroup, msg.userId, msg.messageId, msg.text, msg.raw, msg.replyTo, msg.platform]);
 }
 
 export class OneBot {
@@ -195,6 +238,9 @@ export class OneBot {
     this.myGroupCards = new Map(); // groupId -> card
     this.ws = null;
     this.connected = false;
+    this.stopping = false;
+    this.pendingOperations = new Set();
+    this.reconnectTimer = null;
     this.#connect();
   }
 
@@ -329,8 +375,32 @@ export class OneBot {
     return h;
   }
 
+  stopReceiving() {
+    this.stopping = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  async drain() {
+    while (this.pendingOperations.size) await Promise.allSettled([...this.pendingOperations]);
+  }
+
+  close() {
+    this.stopReceiving();
+    this.connected = false;
+    if (this.ws) { try { this.ws.terminate?.(); if (!this.ws.terminate) this.ws.close(); } catch {} }
+  }
+
+  #track(promise) {
+    this.pendingOperations.add(promise);
+    promise.then(() => this.pendingOperations.delete(promise), () => this.pendingOperations.delete(promise));
+    return promise;
+  }
+
   async #connect() {
+    if (this.stopping) return;
     const { WebSocket } = await import('ws').catch(() => ({ WebSocket: globalThis.WebSocket }));
+    if (this.stopping) return;
     const sock = new WebSocket(this.wsUrl, { headers: this.#headers() });
     this.ws = sock;
 
@@ -347,15 +417,18 @@ export class OneBot {
     });
     sock.on?.('close', () => {
       this.connected = false;
-      console.log('[onebot] 断开，5 秒后重连');
-      setTimeout(() => this.#connect(), 5000);
+      if (!this.stopping) {
+        console.log('[onebot] 断开，5 秒后重连');
+        this.reconnectTimer = setTimeout(() => this.#connect(), 5000);
+      }
     });
     sock.on?.('error', (e) => console.log('[onebot] 出错 ' + (e?.message || e)));
     sock.on?.('message', async (data) => {
       let ev;
       try { ev = JSON.parse(String(data)); } catch { return; }
       if (process.env.ONEBOT_DEBUG) console.log('[RAW] ' + String(data).slice(0, 300));
-      try { await this.#handle(ev); } catch (e) { console.error('[handle 出错] ' + (e?.stack || e)); }
+      if (this.stopping) return;
+      try { await this.#track(this.#handle(ev)); } catch (e) { console.error('[handle 出错] ' + (e?.stack || e)); }
     });
   }
 
@@ -565,11 +638,27 @@ export class OneBot {
     if (replyId) {
       try {
         const replyRes = await this.api('get_msg', { message_id: replyId });
-        if (replyRes.ok && replyRes.data?.data) {
-          replyRef = replyRes.data.data;
-          collectAts(replyRef.message);
+        if (!replyRes.ok || !replyRes.data?.data) {
+          // 失败不再静默吞掉，只记录脱敏原因码（不含消息正文与 ID）
+          console.warn(`[onebot] 引用解析失败 reason=GET_MSG_${replyRes.ok ? 'NO_DATA' : 'API_ERROR'} scope=${isGroup ? 'group' : 'private'}`);
+        } else {
+          const ref = replyRes.data.data;
+          const refGroup = ref.group_id == null ? '' : String(ref.group_id);
+          const refUser = ref.user_id == null ? '' : String(ref.user_id);
+          // 归属校验：群引用必须同群，私聊引用必须是同一对端；不符则不用这段引用。
+          const scopeOk = isGroup
+            ? (!refGroup || refGroup === String(ev.group_id || ''))
+            : (!refUser || refUser === String(ev.user_id || ''));
+          if (!scopeOk) {
+            console.warn(`[onebot] 引用解析失败 reason=SCOPE_MISMATCH scope=${isGroup ? 'group' : 'private'}`);
+          } else {
+            replyRef = ref;
+            collectAts(replyRef.message);
+          }
         }
-      } catch (e) {}
+      } catch (e) {
+        console.warn(`[onebot] 引用解析失败 reason=GET_MSG_EXCEPTION scope=${isGroup ? 'group' : 'private'}`);
+      }
     }
 
     if (atUids.size > 0) {
@@ -628,11 +717,20 @@ export class OneBot {
       messageId: String(ev.message_id || ''),
       time: (ev.time || Math.floor(Date.now() / 1000)) * 1000,
     };
+    if (ev.message_type === 'private') {
+      msg.platform = 'qq';
+      memoryMessageEvidence.set(msg, JSON.stringify([msg.key, msg.isGroup, msg.userId, msg.messageId, msg.text, msg.raw, msg.replyTo, msg.platform]));
+    }
     this.onMessage?.(msg);
   }
 
-  async api(action, params = {}) {
-    if (!this.httpUrl) return { ok: false, error: '没配 httpUrl' };
+  api(action, params = {}) {
+    return this.#track(this.#api(action, params));
+  }
+
+  async #api(action, params = {}) {
+    const isSend = action === 'send_group_msg' || action === 'send_private_msg';
+    if (!this.httpUrl) return { ok: false, error: '没配 httpUrl', ...(isSend ? { outcome: 'permanent' } : {}) };
     try {
       const r = await fetch(this.httpUrl + '/' + action, {
         method: 'POST',
@@ -642,9 +740,19 @@ export class OneBot {
       });
       const t = await r.text();
       let j; try { j = JSON.parse(t); } catch { j = { raw: t }; }
+      if (isSend) {
+        // HTTP success alone is not evidence that OneBot accepted the message.
+        const valid = j && typeof j === 'object' && !Array.isArray(j);
+        if (valid && j.status === 'async') return { ok: false, outcome: 'unknown', data: j, error: 'OneBot send is asynchronous and unconfirmed' };
+        const rejected = valid && (j.status === 'failed' || (typeof j.retcode === 'number' && j.retcode !== 0));
+        if (rejected) return { ok: false, outcome: 'permanent', data: j, error: j.message || j.wording || 'OneBot rejected send' };
+        const confirmed = r.ok && valid && j.status === 'ok' && j.retcode === 0;
+        if (!confirmed) return { ok: false, outcome: 'unknown', data: j, error: j?.message || j?.wording || 'OneBot send result unknown' };
+        return { ok: true, data: j, error: j.message || j.wording };
+      }
       return { ok: r.ok && j.status !== 'failed', data: j, error: j.message || j.wording };
     } catch (e) {
-      return { ok: false, error: String(e.message || e) };
+      return { ok: false, error: String(e.message || e), ...(isSend ? { outcome: 'unknown' } : {}) };
     }
   }
 
@@ -664,7 +772,7 @@ export class OneBot {
     const safeCheck = checkOutput(message);
     if (!safeCheck.ok) {
       console.error(`   [OneBot Guard] 物理终极拦截：阻止向 ${key} 发送敏感内容！(${safeCheck.why}) -> "${message.slice(0, 50)}"`);
-      return Promise.resolve({ ok: false, error: 'BLOCKED_BY_SAFETY_GUARD' });
+      return Promise.resolve({ ok: false, outcome: 'permanent', error: 'BLOCKED_BY_SAFETY_GUARD' });
     }
 
     if (atUserId) message = '[CQ:at,qq=' + atUserId + '] ' + message;

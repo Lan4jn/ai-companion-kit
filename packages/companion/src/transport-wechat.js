@@ -165,7 +165,7 @@ export class WeChatTransport {
 
   async sendVoice(key, voiceB64) {
     // 微信暂走文本降级，避免非官方语音编码导致封号
-    return { ok: false, error: 'voice fallback' };
+    return { ok: false, outcome: 'permanent', error: 'voice fallback' };
   }
 
   async setTyping() {

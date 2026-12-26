@@ -37,6 +37,9 @@ export class GameAutopilot {
     this.brain = null;
     this.bot = null;
     this.lastNotifyRound = 0;
+    this.generation = 0;
+    this.tasks = new Set();
+    this.closed = false;
   }
 
   init({ brain, bot }) {
@@ -74,12 +77,24 @@ export class GameAutopilot {
   /**
    * 开启游戏前台托管
    */
-  async start({ sessionKey, ownerId, initialText = '' } = {}) {
+  track(task) {
+    this.tasks.add(task);
+    task.then(() => this.tasks.delete(task), () => this.tasks.delete(task));
+    return task;
+  }
+
+  start(options = {}) {
+    if (this.closed || this.tasks.size) return Promise.resolve({ ok: false, message: '托管不可启动或正在停止' });
+    return this.track(this.startInternal(options, this.generation));
+  }
+
+  async startInternal({ sessionKey, ownerId, initialText = '' } = {}, generation) {
     if (this.running) {
       return { ok: false, message: '已经在代玩托管中啦！' };
     }
 
     const fg = await this.checkForegroundGame();
+    if (generation !== this.generation) return { ok: false, message: '托管启动已取消' };
     if (!fg.isGame) {
       return {
         ok: false,
@@ -105,17 +120,20 @@ export class GameAutopilot {
   /**
    * 停止托管
    */
-  stop(reason = '用户主动要求停止') {
-    if (!this.running) return;
+  stop(reason = '用户主动要求停止', { notify = true, permanent = false } = {}) {
+    if (permanent) this.closed = true;
+    this.generation++;
+    const wasRunning = this.running;
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    console.log(`[GameAutopilot] 托管已停止：${reason}`);
-    if (this.bot && this.sessionKey) {
-      this.bot.send(this.sessionKey, `【小鱼交还控制权】：${reason}，老爸你自己接手玩吧~`).catch(() => {});
+    if (wasRunning) console.log(`[GameAutopilot] 托管已停止：${reason}`);
+    if (wasRunning && notify && this.bot && this.sessionKey) {
+      this.track(Promise.resolve().then(() => this.bot.send(this.sessionKey, `【小鱼交还控制权】：${reason}，老爸你自己接手玩吧~`)));
     }
+    return Promise.allSettled([...this.tasks]);
   }
 
   /**
@@ -124,7 +142,7 @@ export class GameAutopilot {
   scheduleNext(delayMs) {
     if (!this.running) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.step(), delayMs);
+    this.timer = setTimeout(() => { this.timer = null; this.track(this.step()); }, delayMs);
   }
 
   /**
@@ -135,6 +153,7 @@ export class GameAutopilot {
 
     // 1. 安全第一：前台有效性检查
     const fg = await this.checkForegroundGame();
+    if (!this.running) return;
     if (!fg.isGame) {
       this.stop('检测到你切出游戏退到桌面或打开了其他App，小鱼已自动休眠退出托管');
       return;
@@ -145,6 +164,7 @@ export class GameAutopilot {
 
     try {
       const metrics = await getDisplayMetrics();
+      if (!this.running) return;
       const prompt = `【小鱼云顶之弈自主代玩系统·第 ${this.roundCount} 轮决策】：
 当前设备：老爸的一加真机 (横屏逻辑分辨率: ${metrics.width}x${metrics.height})
 当前状态：你正在前台全屏自主代玩《云顶之弈/自走棋》！
@@ -177,10 +197,10 @@ export class GameAutopilot {
         // 如果模型生成了有趣吐槽或截图，且距上次通知超过 2 轮（或首轮/含截图），发给老爸
         const hasImage = res?.text && res.text.includes('[CQ:image');
         const shouldNotify = res?.text && (this.roundCount === 1 || hasImage || (this.roundCount - this.lastNotifyRound >= 3));
-        if (shouldNotify) {
+        if (shouldNotify && this.running) {
           const clean = res.text.replace(/【[^】]+】/g, '').trim();
           if (clean && this.bot && this.sessionKey) {
-            this.bot.send(this.sessionKey, clean).catch(() => {});
+            await this.bot.send(this.sessionKey, clean);
             this.lastNotifyRound = this.roundCount;
           }
         }

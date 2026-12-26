@@ -49,8 +49,12 @@ const readJsonl = (name) => {
 };
 const MIN = 60000;
 
-function bridgeAlive() {
-  return { alive: true, pid: process.pid };
+function bridgeAlive(getBridgeStatus) {
+  try {
+    const status = getBridgeStatus?.();
+    if (typeof status?.alive === 'boolean') return { alive: status.alive };
+  } catch {}
+  return { alive: null };
 }
 
 function moodSnapshot() {
@@ -72,9 +76,10 @@ function moodSnapshot() {
   const byKey = {
     default: {
       tier: 3,
-      cause: '今日基准心境：平静',
-      sinceAt: Date.now(),
-      updatedAt: Date.now(),
+      source: 'default',
+      cause: '默认基准，暂无心情记录',
+      sinceAt: 0,
+      updatedAt: 0,
       specials: []
     }
   };
@@ -82,8 +87,9 @@ function moodSnapshot() {
   // 1. 获取今日全局心境基线
   if (j && typeof j === 'object') {
     const today = new Date().toISOString().slice(0, 10);
-    const daily = j[today] || Object.values(j).find((v) => v && v.key && v.label);
+    const daily = j[today];
     if (daily) {
+      byKey.default.source = 'daily';
       byKey.default.tier = moodKeyToTier[daily.key] ?? 3;
       byKey.default.cause = `今日心境基线：${daily.label}`;
       byKey.default.sinceAt = daily.at || Date.now();
@@ -94,7 +100,7 @@ function moodSnapshot() {
   const ownerUid = String(OWNER || '578021239').replace(/[^\d]/g, '');
   for (const [sKey, sVal] of Object.entries(sess)) {
     if (!sVal || !sVal.key) continue;
-    const t = moodKeyToTier[sVal.key] ?? 3;
+    const t = Number.isInteger(sVal.panelTier) && sVal.panelTier >= 0 && sVal.panelTier <= 6 ? sVal.panelTier : (moodKeyToTier[sVal.key] ?? 3);
     const isOwner = sKey.includes(ownerUid);
     const k = isOwner ? `person:${ownerUid}` : sKey;
     const lbl = moodLabels[sVal.key] || sVal.label || sVal.key;
@@ -111,6 +117,7 @@ function moodSnapshot() {
     }
     byKey[k] = {
       tier: t,
+      source: 'session',
       cause: sVal.reason || `即时情绪：${lbl}`,
       sinceAt: sVal.updatedAt || Date.now(),
       updatedAt: sVal.updatedAt || Date.now(),
@@ -121,8 +128,8 @@ function moodSnapshot() {
   // 3. 如果 mood.json 里有旧的 byKey 但 session_moods 没覆盖到的非老爸人员，做兜底合并
   if (j && j.byKey && typeof j.byKey === 'object') {
     for (const [k, v] of Object.entries(j.byKey)) {
-      if (!byKey[k] && k !== `person:${ownerUid}`) {
-        byKey[k] = v;
+      if ((!byKey[k] || (k === 'default' && byKey.default.source === 'default')) && k !== `person:${ownerUid}` && v && typeof v === 'object') {
+        byKey[k] = { ...v, source: 'stored' };
       }
     }
   }
@@ -144,6 +151,7 @@ function moodSnapshot() {
         hits: Number(s.hits) || 0,
       }));
     return {
+      source: m.source || 'stored',
       tier: Number.isInteger(Number(m.tier)) ? Number(m.tier) : 3,
       cause: String(m.cause || ''),
       ageMin: m.sinceAt ? Math.round((now - Number(m.sinceAt)) / MIN) : null,
@@ -152,9 +160,9 @@ function moodSnapshot() {
       lastActivityMin: m.lastActivityAt ? Math.round((now - Number(m.lastActivityAt)) / MIN) : null,
     };
   };
-  const owner = pick(`person:${OWNER}`) || pick('default');
+  const owner = pick(`person:${ownerUid}`) || pick('default');
   const others = Object.keys(byKey)
-    .filter((k) => k !== `person:${OWNER}` && k !== 'default')
+    .filter((k) => k !== `person:${ownerUid}` && k !== 'default')
     .map((k) => ({ key: k, ...pick(k) }))
     .filter((x) => x.tier !== 3 || x.specials.length)
     .slice(0, 6);
@@ -178,8 +186,10 @@ function mbtiSnapshot() {
   try {
     const r = readout();
     return {
+      source: (Object.values(readJson('virtue.json')?.axes || {}).some(v => Number(v) !== 0 && Number.isFinite(Number(v))) || Object.keys(r.behavior?.counts7d || {}).length) ? 'derived' : 'baseline',
       code: r.code,
       selfClaim: r.selfClaim,
+      selfClaimSource: 'unverified',
       weekCode: r.weekCode,
       nowCode: r.nowCode,
       shaky: r.shaky,
@@ -269,8 +279,8 @@ function focusSnapshot() {
   const j = readJson('focus.json') || {};
   const now = Date.now();
   const act = readJson('current-activity.json');
-  let platform = j.platform || 'QQ / 虚拟居室';
-  let current = j.current || '在线陪伴与生活';
+  let platform = j.platform || null;
+  let current = j.current || null;
   let sinceMin = j.sinceAt ? Math.round((now - Number(j.sinceAt)) / MIN) : null;
   let errand = j.errand ? {
     what: String(j.errand.what || j.errand.goal || ''),
@@ -322,27 +332,7 @@ function intentSnapshot() {
     }
   }
 
-  // 2. 当前活动衍生出的即时生活意图
-  const act = readJson('current-activity.json');
-  if (act && act.at && (now - act.at < 3600 * 1000)) {
-    if (act.type === 'bili') {
-      out.push({
-        badge: '生活意图',
-        badgeColor: '#58a6ff',
-        text: `把《${act.title}》看完并随手发条弹幕`,
-        target: `B站 · UP: ${act.up}`,
-        at: act.at,
-      });
-    } else if (act.type === 'douyin') {
-      out.push({
-        badge: '生活意图',
-        badgeColor: '#d2a8ff',
-        text: '在抖音评论区抓一条离谱神评',
-        target: '抖音短视频推荐流',
-        at: act.at,
-      });
-    }
-  }
+  // 活动记录不是待办意图：不从浏览行为推测发表弹幕或评论。
 
   // 3. 提给老爸审批的新功能需求待办
   const reqs = readJsonl('dev-requests.jsonl');
@@ -419,7 +409,7 @@ function notebookList() {
       const full = path.join(dir, e.name);
       const r = rel ? rel + '/' + e.name : e.name;
       if (e.isDirectory()) { walk(full, r); continue; }
-      if (!/\.md$/i.test(e.name)) continue;
+      if (!/\.md$/i.test(e.name) || !e.isFile()) continue;
       try {
         const st = fs.statSync(full);
         const head = fs.readFileSync(full, 'utf8').slice(0, 140).replace(/\s+/g, ' ').trim();
@@ -441,7 +431,10 @@ function noteRead(rel) {
     const full = path.resolve(root, s);
     if (full !== root && !full.startsWith(root + path.sep)) return { error: 'outside' };
     if (!/\.md$/i.test(full)) return { error: 'not md' };
-    const st = fs.statSync(full);
+    const realRoot = fs.realpathSync(root);
+    const realFull = fs.realpathSync(full);
+    if (!realFull.startsWith(realRoot + path.sep)) return { error: 'outside' };
+    const st = fs.statSync(realFull);
     if (st.size > 600 * 1024) return { error: 'too big', size: st.size };
     return { path: s, size: st.size, mtime: st.mtimeMs, text: fs.readFileSync(full, 'utf8') };
   } catch (e) { return { error: String(e?.message || e) }; }
@@ -534,28 +527,62 @@ const UNDO_FILE = path.join(STATE, 'undo.json');
 function readUndo() {
   try { return JSON.parse(fs.readFileSync(UNDO_FILE, 'utf8').replace(/^\uFEFF/, '')) || {}; } catch { return {}; }
 }
-function recordUndo(target, items) {
+// Stage each file before committing; on a commit error restore every prior file.
+// This is recoverable for ordinary I/O failures, not atomic across crashes/processes.
+function writeStateBatch(entries) {
+  const originals = entries.map(([file]) => fs.existsSync(file) ? fs.readFileSync(file) : null);
+  const temps = [];
+  let committed = 0;
+  try {
+    for (const [file, content] of entries) {
+      if (content === null) { temps.push(null); continue; }
+      const temp = file + '.panel-' + process.pid + '-' + Math.random().toString(36).slice(2);
+      temps.push(temp);
+      fs.writeFileSync(temp, content, { flag: 'wx', mode: 0o600 });
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (temps[i]) fs.renameSync(temps[i], entries[i][0]);
+      else fs.rmSync(entries[i][0], { force: true });
+      committed++;
+    }
+  } catch (e) {
+    const failures = [];
+    for (let i = committed - 1; i >= 0; i--) {
+      try {
+        if (originals[i] === null) fs.rmSync(entries[i][0], { force: true });
+        else fs.writeFileSync(entries[i][0], originals[i]);
+      } catch (rollback) { failures.push(entries[i][0] + ': ' + rollback.message); }
+    }
+    throw new Error('状态写入失败: ' + e.message + (failures.length ? '；回滚失败，请检查备份: ' + failures.join(', ') : '；已回滚'));
+  } finally {
+    for (const temp of temps) if (temp) try { fs.rmSync(temp, { force: true }); } catch {}
+  }
+}
+function undoEntry(target, items) {
   const all = readUndo();
-  all[target] = { at: Date.now(), items: items.filter((x) => x && x.backup) };
-  try { fs.writeFileSync(UNDO_FILE, JSON.stringify(all, null, 1), 'utf8'); } catch {}
+  all[target] = { at: Date.now(), items };
+  return [UNDO_FILE, JSON.stringify(all, null, 1)];
 }
 function doUndo(target) {
   const all = readUndo();
   const rec = all[target];
   if (!rec || !rec.items || !rec.items.length) return { ok: false, error: '没有可撤销的重置（重置过才有的撤）' };
-  const done = [];
-  for (const it of rec.items) {
-    try {
-      if (!it.backup || !fs.existsSync(it.backup)) continue;
-      fs.copyFileSync(it.backup, path.join(STATE, it.file));
-      done.push(it.file);
-    } catch (e) { /* 单个失败不影响别的 */ }
-  }
+  // Read every backup before changing anything, including the undo record.
+  const entries = rec.items.map(it => [path.join(STATE, it.file), it.absent ? null : fs.readFileSync(it.backup)]);
   delete all[target];
-  try { fs.writeFileSync(UNDO_FILE, JSON.stringify(all, null, 1), 'utf8'); } catch {}
+  entries.push([UNDO_FILE, JSON.stringify(all, null, 1)]);
+  writeStateBatch(entries);
+  const done = rec.items.map(it => it.file);
   editLog('撤销重置 ' + target + ' → ' + done.join(','));
-  if (!done.length) return { ok: false, error: '备份文件不见了，没撤成' };
   return { ok: true, restored: done };
+}
+
+function readMoodState(file, isSession = false) {
+  if (!fs.existsSync(file)) return {};
+  const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!object(value) || (!isSession && value.byKey !== undefined && (!object(value.byKey) || Object.values(value.byKey).some(v => !object(v)))) || (isSession && Object.values(value).some(v => !object(v)))) throw new Error('心情数据格式错误');
+  return value;
 }
 
 function doReset(target) {
@@ -568,15 +595,24 @@ function doReset(target) {
     const axes = {};
     for (const a of AXIS_ALL) axes[a] = 0;
     const out = { version: 2, axes, updatedAt: now, lastReason: '面板手动重置', decayAt: now, dayBudgetDate: day, dayBudget: {} };
-    fs.writeFileSync(file, JSON.stringify(out, null, 2), 'utf8');
-    recordUndo('virtue', [{ file: 'virtue.json', backup }]);
+    if (!backup) throw new Error('德行备份失败，未重置');
+    writeStateBatch([[file, JSON.stringify(out, null, 2)], undoEntry('virtue', [{ file: 'virtue.json', backup }])]);
     return { ok: true, backup, at: now };
   }
   if (target === 'mood') {
     const file = path.join(STATE, 'mood.json');
-    if (!fs.existsSync(file)) return { ok: false, error: '没有 mood.json' };
-    const backup = backupState('mood.json');
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const sessFile = path.join(STATE, 'session_moods.json');
+    const raw = readMoodState(file);
+    const sessions = readMoodState(sessFile, true);
+    const moodExists = fs.existsSync(file);
+    const backup = moodExists ? backupState('mood.json') : null;
+    const sessionBackup = fs.existsSync(sessFile) ? backupState('session_moods.json') : null;
+    if ((moodExists && !backup) || (fs.existsSync(sessFile) && !sessionBackup)) throw new Error('心情备份失败，未重置');
+    const sessionKey = 'private:' + String(OWNER || '578021239');
+    for (const key of new Set([...Object.keys(sessions), sessionKey])) {
+      sessions[key] = { key: 'calm', panelTier: 3, reason: '面板手动重置', intensity: 1, updatedAt: now, turnsSinceUpdate: 0 };
+    }
+
     for (const key of Object.keys(raw.byKey || {})) {
       const e = raw.byKey[key] || {};
       raw.byKey[key] = {
@@ -585,8 +621,10 @@ function doReset(target) {
       };
     }
     raw.updatedAt = now;
-    fs.writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
-    recordUndo('mood', [{ file: 'mood.json', backup }]);
+    writeStateBatch([
+      [file, JSON.stringify(raw, null, 2)], [sessFile, JSON.stringify(sessions, null, 2)],
+      undoEntry('mood', [{ file: 'mood.json', backup, absent: !moodExists }, { file: 'session_moods.json', backup: sessionBackup, absent: !sessionBackup }]),
+    ]);
     return { ok: true, backup, at: now };
   }
   if (target === 'mbti') {
@@ -595,11 +633,13 @@ function doReset(target) {
     if (!fs.existsSync(mbtiFile) && !fs.existsSync(behFile)) return { ok: false, error: '没有 mbti 文件' };
     const b1 = backupState('mbti.json');
     const b2 = backupState('mbti-behavior.jsonl');
-    // 清自我声明型 + 型码 + 历史，行为账本清空；weight/统计外壳本身是推导出来的，不存文件
+    if ((fs.existsSync(mbtiFile) && !b1) || (fs.existsSync(behFile) && !b2)) throw new Error('人格备份失败，未重置');
     const fresh = { version: 3, code: null, codeSince: 0, selfClaim: null, history: [], updatedAt: now, lastReason: '面板手动重置 MBTI' };
-    fs.writeFileSync(mbtiFile, JSON.stringify(fresh, null, 2), 'utf8');
-    if (fs.existsSync(behFile)) fs.writeFileSync(behFile, '', 'utf8');
-    recordUndo('mbti', [{ file: 'mbti.json', backup: b1 }, { file: 'mbti-behavior.jsonl', backup: b2 }]);
+    const items = [{ file: 'mbti.json', backup: b1, absent: !b1 }, { file: 'mbti-behavior.jsonl', backup: b2, absent: !b2 }];
+    const entries = [[mbtiFile, JSON.stringify(fresh, null, 2)]];
+    if (b2) entries.push([behFile, '']);
+    entries.push(undoEntry('mbti', items));
+    writeStateBatch(entries);
     return { ok: true, backup: b1 || b2, at: now };
   }
   return { ok: false, error: '未指定要重置哪个（target=virtue|mood）' };
@@ -610,7 +650,8 @@ function doSet(kind, params) {
   const now = Date.now();
   if (kind === 'virtue') {
     const axis = String(params.get('axis') || '');
-    const val = Math.round(Number(params.get('value')));
+    const raw = params.get('value');
+    const val = raw === null || !/^-?\d+$/.test(raw) ? NaN : Number(raw);
     if (!AXIS_ALL.includes(axis)) return { ok: false, error: '没有这根轴：' + axis };
     if (!Number.isFinite(val) || val < -10 || val > 10) return { ok: false, error: '数值要在 −10 ~ +10' };
     const file = path.join(STATE, 'virtue.json');
@@ -630,11 +671,12 @@ function doSet(kind, params) {
     return { ok: true, from, to: val };
   }
   if (kind === 'mood') {
-    const val = Math.round(Number(params.get('value')));
+    const raw = params.get('value');
+    const val = raw === null || !/^-?\d+$/.test(raw) ? NaN : Number(raw);
     if (!Number.isFinite(val) || val < 0 || val > 6) return { ok: false, error: '档位要在 0 ~ 6' };
     const want = String(params.get('key') || '');
     const file = path.join(STATE, 'mood.json');
-    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const j = readMoodState(file);
     j.byKey = j.byKey || {};
     const has = (k) => Object.prototype.hasOwnProperty.call(j.byKey, k);
     const ownerKey = 'person:' + String(OWNER || '');
@@ -653,30 +695,19 @@ function doSet(kind, params) {
       e.updatedAt = now;
       // 手动改的档位给 20 分钟保护期，不然下一轮情绪结算就把它冲了
       e.frozenUntil = now + 20 * 60 * 1000;
-      e.cause = '面板手动改成「' + TIER_NAMES[val] + '」（20 分钟内不被对话改掉）';
-      editLog('情绪 ' + k + ' 档位 ' + from + '→' + val);
+      e.cause = '面板手动改成「' + TIER_NAMES[val] + '」（会随对话和时间变化）';
+
       changed += 1;
     }
     j.updatedAt = now;
-    fs.writeFileSync(file, JSON.stringify(j, null, 2), 'utf8');
-
-    // 同步到小鱼的 session_moods.json，让私聊实时生效
-    try {
-      const sessFile = path.join(STATE, 'session_moods.json');
-      let sess = {};
-      try { sess = JSON.parse(fs.readFileSync(sessFile, 'utf8')); } catch {}
-      const tierToKey = { 0: 'irritable', 1: 'pout', 2: 'pout', 3: 'flat', 4: 'good', 5: 'happy', 6: 'happy' };
-      const ownerUid = String(OWNER || '578021239');
-      const sessKey = 'private:' + ownerUid;
-      sess[sessKey] = {
-        key: tierToKey[val] || 'flat',
-        reason: '面板手动调节为「' + TIER_NAMES[val] + '」',
-        intensity: val >= 5 || val <= 1 ? 2 : 1,
-        updatedAt: now,
-        turnsSinceUpdate: 0
-      };
-      fs.writeFileSync(sessFile, JSON.stringify(sess, null, 2), 'utf8');
-    } catch {}
+    // An invalid existing session file is an error, never silently replace it.
+    const sessFile = path.join(STATE, 'session_moods.json');
+    const sess = readMoodState(sessFile, true);
+    const tierToKey = { 0: 'pout', 1: 'pout', 2: 'aggrieved', 3: 'calm', 4: 'coaxed', 5: 'happy', 6: 'happy' };
+    const sessKey = 'private:' + String(OWNER || '578021239');
+    sess[sessKey] = { key: tierToKey[val], panelTier: val, reason: '面板手动调节为「' + TIER_NAMES[val] + '」', intensity: val >= 5 || val <= 1 ? 2 : 1, updatedAt: now, turnsSinceUpdate: 0 };
+    writeStateBatch([[file, JSON.stringify(j, null, 2)], [sessFile, JSON.stringify(sess, null, 2)]]);
+    editLog('情绪 ' + target + ' 档位 →' + val);
 
     return { ok: true, changed, to: val };
   }
@@ -685,8 +716,11 @@ function doSet(kind, params) {
 
 function setTarotEnabled(enabled) {
   const file = path.join(STATE, 'tarot.json');
-  let st = {};
-  try { st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { st = { date: '', history: [] }; }
+  let st = { date: '', history: [] };
+  if (fs.existsSync(file)) {
+    st = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (!st || typeof st !== 'object' || Array.isArray(st)) throw new Error('塔罗数据格式错误');
+  }
   st.enabled = Boolean(enabled);
   st.updatedAt = Date.now();
   fs.mkdirSync(STATE, { recursive: true });
@@ -697,7 +731,10 @@ function setTarotEnabled(enabled) {
 // 2026-11-04：清空实时聊天记录（先备份，再清空文件）
 function doClearChat() {
   const file = path.join(STATE, 'chat-tail.jsonl');
-  if (!fs.existsSync(file)) return { ok: true, cleared: 0, backup: null };
+  if (!fs.existsSync(file)) {
+    try { fs.writeFileSync(file, '', 'utf8'); return { ok: true, cleared: 0, backup: null }; }
+    catch (e) { return { ok: false, error: String(e?.message || e) }; }
+  }
   let n = 0;
   try { n = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length; } catch {}
   const backup = backupState('chat-tail.jsonl');
@@ -721,7 +758,7 @@ function chatSnapshot() {
   } catch { rows = []; }
 
   // 如果没有独立的 chat-tail.jsonl，从共享对话流水 turns.jsonl 中提取老爸私聊记录
-  if (!rows.length) {
+  if (!fs.existsSync(file)) {
     try {
       const turnsFile = path.join(STATE, 'turns.jsonl');
       if (fs.existsSync(turnsFile)) {
@@ -770,11 +807,11 @@ function chatSnapshot() {
   };
 }
 
-function relationshipSnapshot() {
+function relationshipSnapshot(respectGuard = null) {
   const people = readJson('people.json') || {};
-  const respect = readJson('respect.json') || { users: {} };
+  const respect = respectGuard ? { users: Object.fromEntries(respectGuard.snapshot().map(({ userId, ...u }) => [userId, u])) } : (readJson('respect.json') || { users: {} });
   const relationships = readJson('relationships.json') || {};
-  const ownerUin = '578021239';
+  const ownerUin = String(OWNER || '');
 
   const nodes = [];
   const links = [];
@@ -785,17 +822,17 @@ function relationshipSnapshot() {
     name: '小肥鱼',
     role: 'AI 伴侣',
     tier: 'self',
-    interactions: 9999,
+    interactions: 0,
     isSelf: true,
   });
 
   // 2. 老爸（养父）
   const ownerPerson = people[ownerUin] || {};
-  const ownerDlg = typeof ownerPerson.dialogues === 'number' ? ownerPerson.dialogues : Math.max(ownerPerson.interactions || 0, 95);
-  const ownerSeen = typeof ownerPerson.messagesSeen === 'number' ? ownerPerson.messagesSeen : Math.max(ownerPerson.interactions || 0, 2491);
+  const ownerDlg = typeof ownerPerson.dialogues === 'number' ? ownerPerson.dialogues : (Number(ownerPerson.interactions) || 0);
+  const ownerSeen = typeof ownerPerson.messagesSeen === 'number' ? ownerPerson.messagesSeen : (Number(ownerPerson.interactions) || 0);
   nodes.push({
     id: ownerUin,
-    name: ownerPerson.name || '老爸 (真是咩咩又罗罗)',
+    name: ownerPerson.name || '老爸',
     role: '老爸 · 养父',
     tier: 'family',
     dialogues: ownerDlg,
@@ -882,7 +919,7 @@ function relationshipSnapshot() {
   }
 
   for (const item of topFriends) {
-    const isDisliked = item.respect?.disliked || item.respect?.strikes >= 3;
+    const isDisliked = item.respect?.disliked === true;
     const isWarning = !isDisliked && item.respect && item.respect.strikes > 0;
     const tier = isDisliked ? 'disliked' : (isWarning ? 'warning' : 'friend');
     
@@ -921,11 +958,11 @@ function relationshipSnapshot() {
       const resp = dislikedMap[uid];
       const rel = relationships[uid] || {};
       const isOwner = uid === ownerUin;
-      const isDisliked = resp?.disliked || resp?.strikes >= 3;
+      const isDisliked = resp?.disliked === true;
       const isWarning = !isDisliked && resp && resp.strikes > 0;
       const tier = isOwner ? 'family' : (isDisliked ? 'disliked' : (isWarning ? 'warning' : (rel.intimacy >= 20 ? 'friend' : 'acquaintance')));
-      const dlg = isOwner ? Math.max(p.dialogues || 0, 95) : (typeof p.dialogues === 'number' ? p.dialogues : (p.topics?.length || 0));
-      const seen = isOwner ? Math.max(p.messagesSeen || 0, 2491) : (typeof p.messagesSeen === 'number' ? p.messagesSeen : (Number(p.interactions) || 0));
+      const dlg = isOwner ? (Number(p.dialogues ?? p.interactions) || 0) : (typeof p.dialogues === 'number' ? p.dialogues : (p.topics?.length || 0));
+      const seen = isOwner ? (Number(p.messagesSeen ?? p.interactions) || 0) : (typeof p.messagesSeen === 'number' ? p.messagesSeen : (Number(p.interactions) || 0));
       return {
         id: uid,
         name: p.name || uid,
@@ -994,11 +1031,11 @@ function lessonSnapshot() {
   };
 }
 
-function snapshot() {
+function snapshot({ respectGuard = null, getBridgeStatus = null } = {}) {
   return {
     now: Date.now(),
     owner: OWNER,
-    bridge: bridgeAlive(),
+    bridge: bridgeAlive(getBridgeStatus),
     mood: moodSnapshot(),
     virtue: virtueSnapshot(),
     mbti: mbtiSnapshot(),
@@ -1012,7 +1049,7 @@ function snapshot() {
     tarot: readJson('tarot.json'),
     lessons: lessonSnapshot(),
     chat: chatSnapshot(),
-    relationships: relationshipSnapshot(),
+    relationships: relationshipSnapshot(respectGuard),
     notebook: notebookList(),
     logs: logTail(12),
   };
@@ -1333,7 +1370,7 @@ const PAGE = String.raw`<!doctype html>
       <div class="sub" id="mbtiSub" style="margin-top:10px"></div>
       <ul class="prio" id="prio" style="margin-top:6px"></ul>
     </section>
-    <section class="card"><h2>注意力（focus）<span class="tsub">真实生活 · 动作中</span></h2><div id="focus"></div></section>
+    <section class="card"><h2>注意力（focus）<span class="tsub">最近活动记录</span></h2><div id="focus"></div></section>
     <section class="card"><h2>待办的意图<span class="tsub">队列发送 · 场景动作 · 待办心智</span></h2><div id="intents"></div></section>
     <section class="card nb"><h2>大肥鱼的本子<span class="nb-count" id="nbCount"></span></h2><div id="notebook"></div></section>
   </div>
@@ -1345,7 +1382,7 @@ const PAGE = String.raw`<!doctype html>
       </div>
             <div class="colR">
       <section class="card moodbig"><h2 style="display:flex;align-items:center;gap:8px">心情（情绪）<button class="rst" id="rstMood">重置</button><button class="und" id="undoMood" title="撤销上一次重置">刚刚手滑了</button></h2><div id="mood"></div><canvas id="water"></canvas><div class="water-cap" id="waterCap"></div></section>
-      <section class="card tarotcard"><h2 style="display:flex;align-items:center;gap:8px">塔罗牌灵<span class="tsub">趣味小模块 · 每日早上 6 点刷新</span><button class="und" id="tarotReroll" title="立刻重新抽一张，完全随机，可能又抽到同一张同一个牌位">重新手动抽牌</button><button class="rsti" id="tarotHelp" title="看规则">?</button><label class="sw"><input type="checkbox" id="tarotSw"><i></i><span id="tarotSwTxt">开</span></label></h2><div id="tarot"></div><div id="tarotRules" style="display:none;margin-top:10px;padding:10px 12px;border:1px dashed #2b3542;border-radius:8px;background:#0f141b;color:#a9b4c0;font-size:12px;line-height:1.75"><b style="color:#e6edf3">牌灵是怎么来的</b><br>· 每天 <b>06:00</b> 换一张（凌晨 5 点还算昨天的牌）<br>· <b>纯随机</b>：22 张 × 正逆位，一共 44 个牌位，不放回、不看德行情绪 MBTI<br>· <b>每天刷新有限制</b>：近 3 天出现过的「同一张牌 + 同一个正逆位」不进候选<br>· 也就是说：牌可以重复，<b>牌位</b>不重复（星星逆位之后，还能抽到星星正位）<br>· <b>「重新手动抽牌」不设任何限制</b>：44 个牌位纯随机，同一张同一个牌位也可能再抽到<br>· 它只调<b>说话的语气</b>，不改德行数值、不改情绪档位<br>· 会轻微影响当天<b>情绪敏感度</b>（最多 ±40%，只改"多容易触发"）<br>· 卡面按正逆位摆：逆位就是翻过来的那张<br>· 关掉右上开关 → 不抽牌、不注入，完全不参与</div><div id="tarotRules" style="display:none;margin-top:10px;padding:10px 12px;border:1px dashed #2b3542;border-radius:8px;background:#0f141b;color:#a9b4c0;font-size:12px;line-height:1.75"><b style="color:#e6edf3">牌灵是怎么来的</b><br>· 每天 <b>06:00</b> 换一张（凌晨 5 点还算昨天的牌）<br>· <b>纯随机</b>：22 张等概率、正逆位五五开，<b>不看</b>德行 / 情绪 / MBTI<br>· 近 <b>3 天</b>抽过的不进候选，免得天天撞同一张<br>· 它只调<b>说话的语气</b>，不改德行数值、不改情绪档位<br>· 会轻微影响当天<b>情绪敏感度</b>（最多 ±40%，只改“多容易触发”）<br>· 卡面按正逆位摆：逆位就是翻过来的那张<br>· 关掉右上开关 → 不抽牌、不注入，完全不参与</div></section>
+      <section class="card tarotcard"><h2 style="display:flex;align-items:center;gap:8px">塔罗牌灵<span class="tsub">趣味小模块 · 每日早上 6 点刷新</span><button class="und" id="tarotReroll" title="立刻重新抽一张，完全随机，可能又抽到同一张同一个牌位">重新手动抽牌</button><button class="rsti" id="tarotHelp" title="看规则">?</button><label class="sw"><input type="checkbox" id="tarotSw"><i></i><span id="tarotSwTxt">开</span></label></h2><div id="tarot"></div><div id="tarotRules" style="display:none;margin-top:10px;padding:10px 12px;border:1px dashed #2b3542;border-radius:8px;background:#0f141b;color:#a9b4c0;font-size:12px;line-height:1.75"><b style="color:#e6edf3">牌灵是怎么来的</b><br>· 每天 <b>06:00</b> 换一张（凌晨 5 点还算昨天的牌）<br>· <b>纯随机</b>：22 张 × 正逆位，一共 44 个牌位，不放回、不看德行情绪 MBTI<br>· <b>每天刷新有限制</b>：近 3 天出现过的「同一张牌 + 同一个正逆位」不进候选<br>· 也就是说：牌可以重复，<b>牌位</b>不重复（星星逆位之后，还能抽到星星正位）<br>· <b>「重新手动抽牌」不设任何限制</b>：44 个牌位纯随机，同一张同一个牌位也可能再抽到<br>· 它只调<b>说话的语气</b>，不改德行数值、不改情绪档位<br>· 会轻微影响当天<b>情绪敏感度</b>（最多 ±40%，只改"多容易触发"）<br>· 卡面按正逆位摆：逆位就是翻过来的那张<br>· 关掉右上开关 → 不抽牌、不注入，完全不参与</div></section>
       </div>
       <section class="card chatcard" id="chatCard"><h2 style="display:flex;align-items:center;gap:8px">实时聊天<span class="tsub" id="chatHint">她左你右 · 真实收发</span><button class="und" id="chatClear" title="把所有聊天记录清掉（先备份）">清除记录</button><button class="und" id="chatToggle" style="margin-left:auto">收起</button></h2><div class="cbody" id="chat"></div></section>
     </div>
@@ -1356,9 +1393,9 @@ const PAGE = String.raw`<!doctype html>
     <section class="card relcard" id="relCard">
       <h2 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         人际关系网络图谱
-        <span class="tsub">社交圈 · 养父与全量群友印象小账本</span>
+        <span class="tsub">社交圈 · 关系数值含默认值、估算，非实测；独立面板尊重状态为文件快照</span>
         <div class="rel-search-wrap" style="position:relative;margin-left:auto;display:flex;align-items:center;gap:6px">
-          <input type="text" id="relSearch" placeholder="🔍 搜群友昵称 / QQ号 (全量219人)..." list="relRosterList" style="background:#0a0e13;border:1px solid #232b36;color:#e6edf3;padding:4px 10px;border-radius:6px;font-size:12px;outline:none;width:220px">
+          <input type="text" id="relSearch" placeholder="🔍 搜群友昵称 / QQ号..." list="relRosterList" style="background:#0a0e13;border:1px solid #232b36;color:#e6edf3;padding:4px 10px;border-radius:6px;font-size:12px;outline:none;width:220px">
           <datalist id="relRosterList"></datalist>
           <div class="rel-filter" id="relFilter" style="display:flex;gap:4px">
             <button class="rel-btn active" data-filter="all">全部</button>
@@ -1391,7 +1428,7 @@ const TIERS=['非常愤怒','生气','有点生气','平静','有点小开心','
 const AXES=[['谦卑','傲慢'],['仁爱','嫉妒'],['耐心','暴怒'],['勤勉','懒惰'],['慷慨','贪婪'],['节制','暴食'],['贞洁','色欲'],['诚实','虚伪'],['勇敢','怯懦'],['好奇','无趣']];
 const FN=["Ni","Ne","Si","Se","Ti","Te","Fi","Fe"];
 const el=(id)=>document.getElementById(id);
-const esc=(s)=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const mins=(m)=>m==null?'':(m<60?m+' 分钟':(m<1440?Math.round(m/60)+' 小时':Math.round(m/1440)+' 天'));
 
 // 2026-11-04 面板写入：德行/心情重置、牌灵开关（都先备份，都在本机）
@@ -1409,7 +1446,7 @@ async function editVirtueAt(axis, ev){
 async function editVirtue(axis, cur){
   const raw = prompt('「'+axis+'」现在是 '+cur+'。输入新值（−10 ~ +10，正=美德侧，负=罪侧）：', cur);
   if(raw===null) return;
-  const v = Math.round(Number(raw));
+  const v = /^-?\\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
   if(!Number.isFinite(v) || v < -10 || v > 10){ alert('要 −10 到 +10 之间的整数'); return; }
   const r = await panelPost('/api/set?kind=virtue&axis='+encodeURIComponent(axis)+'&value='+v);
   if(!r.ok) alert('没改成：'+r.error);
@@ -1418,8 +1455,8 @@ async function editVirtue(axis, cur){
 async function editMood(cur){
   const raw = prompt('温度档位现在是 '+cur+'（0 非常愤怒 … 3 平静 … 6 十分开心）。输入 0~6：', cur);
   if(raw===null) return;
-  const v = Math.round(Number(raw));
-  if(!Number.isFinite(v) || v < 0 || v > 6){ alert('要 0 到 6'); return; }
+  const v = /^\\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+  if(!Number.isFinite(v) || v < 0 || v > 6){ alert('要 0 到 6 的整数'); return; }
   const r = await panelPost('/api/set?kind=mood&value='+v);
   if(!r.ok) alert('没改成：'+r.error);
   tick();
@@ -1435,7 +1472,7 @@ function wireButtons(){
   try { wireChat(); } catch {}
   const cc=el('chatClear');
   if(cc) cc.onclick=async()=>{
-    if(cc.disabled) return;
+    if(cc.disabled || CHAT_SENDING) return;
     cc.disabled=true;
     try { await clearChat(); } finally { cc.disabled=false; }
   };
@@ -1496,8 +1533,10 @@ function chatTime(ms){ return new Date(ms).toLocaleTimeString('zh-CN',{hour12:fa
 
 let CHAT_LAST_AT = 0;
 let CHAT_CLEARING = false;
+let CHAT_SENDING = false;
 
 function animateBubblesOut(){
+  if(document.hidden) return Promise.resolve();
   const scr=el('chatScreen');
   const rows=scr ? [...scr.querySelectorAll('.msg')] : [];
   if(!rows.length) return Promise.resolve();
@@ -1528,22 +1567,24 @@ function bindChatInput(){
   if(!inp||inp.dataset.bound) return;
   inp.dataset.bound='1';
   const doSend=async()=>{
+    if(CHAT_SENDING || CHAT_CLEARING) return;
     const txt=(inp.value||'').trim();
     if(!txt) return;
+    CHAT_SENDING=true;
+    if(btn) btn.disabled=true;
     inp.value='';
-    const scr=el('chatScreen');
-    if(scr){
-      scr.innerHTML+='<div class="msg me"><div class="b">'+esc(txt)+'</div><span class="t">'+chatTime(Date.now())+'</span></div>';
-      scr.scrollTop=scr.scrollHeight;
-    }
     try{
       const res=await panelPost('/api/chat/send?text='+encodeURIComponent(txt));
-      if(res&&res.reply&&scr){
-        scr.innerHTML+='<div class="msg fish"><div class="b">'+esc(res.reply)+'</div><span class="t">'+chatTime(Date.now())+'</span></div>';
-        scr.scrollTop=scr.scrollHeight;
+      if(!res.ok){
+        if(!inp.value) inp.value=txt;
+        else alert('未发送的内容：'+txt);
+        alert('没发送：'+res.error);
       }
-    }catch(e){}
-    setTimeout(tick, 1000);
+      await tick();
+    } finally {
+      CHAT_SENDING=false;
+      if(btn) btn.disabled=false;
+    }
   };
   inp.addEventListener('keydown', (e)=>{ if(e.key==='Enter') doSend(); });
   if(btn) btn.addEventListener('click', doSend);
@@ -1554,7 +1595,12 @@ function renderChat(c){
   const box=el('chat'); if(!box) return;
   const head='<div class="phonewrap"><div class="phone"><div class="pbar"><b>大肥鱼</b><span>私聊 · 真实收发</span><i class="dotlive"></i></div>';
   const foot='<div class="pinput"><input id="chatInput" placeholder="给小鱼发消息（回车发送）..." autocomplete="off"><button id="chatSendBtn">发送</button></div></div></div>';
-  if(!c||!c.rows.length){ box.innerHTML=head+'<div class="screen" id="chatScreen"><div class="empty" style="padding:14px">还没有聊天记录</div></div>'+foot; bindChatInput(); return; }
+  if(!c||!c.rows.length){
+    const scr=el('chatScreen');
+    if(scr) scr.innerHTML='<div class="empty" style="padding:14px">还没有聊天记录</div>';
+    else { box.innerHTML=head+'<div class="screen" id="chatScreen"><div class="empty" style="padding:14px">还没有聊天记录</div></div>'+foot; bindChatInput(); }
+    return;
+  }
   const rows=c.rows;
   const scr=el('chatScreen');
   const atBottom = scr ? (scr.scrollHeight - scr.scrollTop - scr.clientHeight < 40) : true;
@@ -1597,6 +1643,15 @@ async function unblockUser(uid){
 
 function renderRelations(rel){
   if(!rel||!rel.nodes) return;
+  // Snapshot objects are replaced on every poll; retain the user's layout.
+  const previous = new Map((REL_DATA?.nodes || []).map(n => [n.id, n]));
+  for(const node of rel.nodes){
+    const old = previous.get(node.id);
+    if(old && Number.isFinite(old.x) && Number.isFinite(old.y)){
+      node.x = old.x; node.y = old.y; node.r = old.r;
+    }
+  }
+  if(REL_DRAG_NODE) REL_DRAG_NODE = rel.nodes.find(n => n.id === REL_DRAG_NODE.id) || null;
   REL_DATA = rel;
   const cvs = el('relCanvas');
   if(!cvs) return;
@@ -2054,6 +2109,13 @@ function radarSVG(radar,size=260,radarNow=null){
 }
 function renderMBTI(m){
   if(!m) return el('radar').innerHTML='<div class="empty">读不到 mbti.json</div>';
+  if(m.source==='baseline'){
+    RADAR=null; CODE='';
+    el('mbtiBig').textContent='MBTI — 暂无数据'; el('mbtiGroup').textContent='默认底分不代表实测';
+    el('fishAvatar').removeAttribute('src'); el('fishName').textContent='';
+    el('radar').innerHTML='<div class="empty">暂无德行或行为记录，无法推导人格</div>';
+    el('nums').innerHTML=''; el('prio').innerHTML=''; el('mbtiSub').textContent='尚无足够来源；默认型码不作为结果展示。'; return;
+  }
   // 2026-11-04 显示改用七天实测（主人要求：别用她自己以为的型）
   // 雷达本来就是 radarWeek；大字、颜色、小鱼、导出 PNG 一律跟着周码走。
   const WEEK=String(m.weekCode||m.code||'').toUpperCase();
@@ -2071,10 +2133,11 @@ function renderMBTI(m){
   el('radar').innerHTML=radarSVG(m.radarWeek,236,m.radarNow);
   el('nums').innerHTML=FN.map(f=>'<div>'+f+' <b>'+(m.radarWeek[f]||0)+'</b> <span style="opacity:.5">此刻 '+(m.radarNow[f]||0)+'</span></div>').join('');
   const bits=[];
+  bits.push('模型推导（基于德行、行为及默认底分，并非 MBTI 测评）');
   bits.push('这周读作 <b style="color:var(--txt)">'+esc((m.weekCode||'—')+(typeName(m.weekCode)?' '+typeName(m.weekCode):''))+'</b> <span style="opacity:.55">（大字、雷达、小鱼都按它）</span>');
-  bits.push('她自称 <b style="color:var(--txt)">'+esc((m.selfClaim||m.code||'—')+(typeName(m.selfClaim||m.code)?' '+typeName(m.selfClaim||m.code):''))+'</b> <span style="opacity:.55">（只影响她自己怎么说，不参与显示）</span>');
+  bits.push('存储型码（可能为默认，并非自称证据） <b style="color:var(--txt)">'+esc((m.selfClaim||m.code||'—')+(typeName(m.selfClaim||m.code)?' '+typeName(m.selfClaim||m.code):''))+'</b> <span style="opacity:.55">（不参与当前推导显示）</span>');
   if(m.nowCode!==m.weekCode) bits.push('此刻偏 '+esc(m.nowCode+(typeName(m.nowCode)?' '+typeName(m.nowCode):'')));
-  bits.push('型码已定 '+m.codeAgeDays+' 天（每 7 天重算，跨 60 分才翻）');
+  bits.push('存储型码年龄：'+m.codeAgeDays+' 天（可能含默认状态）');
   const hist=(m.history||[]).map(h=>new Date(h.at).toLocaleDateString('zh-CN')+' '+h.from+(typeName(h.from)?' '+typeName(h.from):'')+' → '+h.to+(typeName(h.to)?' '+typeName(h.to):''));
   if(hist.length) bits.push('翻过：'+esc(hist.join('；')));
   el('mbtiSub').innerHTML=bits.join('<br>');
@@ -2100,8 +2163,11 @@ el('png').onclick=async()=>{
   ctx.fillStyle='rgba(139,148,158,.95)'; ctx.font='400 26px "Microsoft YaHei",sans-serif';
   ctx.fillText((typeName(code)?typeName(code)+' · ':'')+GROUP_NAME[g]+'组 · '+g+'　荣格八维 0~100', 66, 176);
   try{
-    const [rad, fis]=await Promise.all([loadImg(svgUrl), loadImg('/mbti/'+code+'.png')]);
+    const rad=await loadImg(svgUrl);
     ctx.drawImage(rad, 100, 210, 880, 880);
+  }catch(e){ alert('雷达图加载失败，无法导出 PNG'); return; }
+  try{
+    const fis=await loadImg('/mbti/'+code+'.png');
     ctx.drawImage(fis, 720, 720, 280, 280);
   }catch(e){}
   const a=document.createElement('a'); a.download='大肥鱼-雷达-'+code+'.png'; a.href=c.toDataURL('image/png'); a.click();
@@ -2223,7 +2289,8 @@ function renderMood(m,files){
   const o=m.owner||{};
   const tier=o.tier??3;
   const sp=Array.isArray(o.specials)?o.specials:[];
-  let h='<div class="big" style="cursor:pointer" title="点一下改温度档位（0~6）" onclick="editMood('+tier+')">'+TIERS[tier]+'</div>';
+  let h=o.source==='default'?'<div class="sub">默认基准（暂无心情记录，不代表实际心情）</div>':o.source==='daily'?'<div class="sub">每日基线（非即时情绪）</div>':'';
+  h+='<div class="big" style="cursor:pointer" title="点一下改温度档位（0~6）" onclick="editMood('+tier+')">'+TIERS[tier]+'</div>';
   h+='<div class="dots">'+TIERS.map((_,i)=>'<div class="dot'+(i===tier?' on'+(tier<3?' hot':''):'')+'" style="cursor:pointer" title="'+TIERS[i]+'" onclick="editMoodAt('+i+')"></div>').join('')+'</div>';
   if(o.cause) h+='<div class="sub">起因：'+esc(o.cause)+'</div>';
   const bits=[];
@@ -2382,6 +2449,7 @@ function renderNotebook(list){
   }
   const sig=list.map(f=>f.path+f.mtime).join('|');
   if(sig===NB.sig) return;          // 没变化就别重画，免得把展开的收起来
+  NB.cache.clear();                 // 文件发生变化时不能继续显示旧内容
   NB.sig=sig;
   el('nbCount').textContent=list.length+' 篇';
   const byDir={};
@@ -2471,13 +2539,14 @@ const DECAY_DAYS=3;      // 三天回一格（virtue-engine 里的 DECAY_INTERVA
 function renderVirtue(v,files,reasoning,tarot){
   if(!v) return el('virtue').innerHTML='<div class="empty">读不到 virtue.json</div>';
   const axes=v.axes||{};
-  let h='';
+  let h='<div class="sub">已保存的状态值（不等同于实测）</div>';
   // 2026-11-03 主人要求：左边宗罪、右边美德，数值压在条上面
   for(const [vir,sin] of AXES){
-    const n=Number(axes[vir]||0), w=Math.min(50,Math.abs(n)*5);
+    const known=Object.hasOwn(axes,vir) && Number.isFinite(Number(axes[vir]));
+    const n=known?Number(axes[vir]):0, w=Math.min(50,Math.abs(n)*5);
     const col=n>0?'var(--accent)':n<0?'var(--bad)':'#39424f';
     h+='<div class="vrow">'
-      +'<div class="vhead"><span class="vsin">'+sin+'</span><span class="vnum" style="color:'+col+'">'+(n>0?'+'+n:n)+'</span><span class="vvir">'+vir+'</span></div>'
+      +'<div class="vhead"><span class="vsin">'+sin+'</span><span class="vnum" style="color:'+col+'">'+(known?(n>0?'+'+n:n):'—')+'</span><span class="vvir">'+vir+'</span></div>'
       +'<div class="vhit" title="点哪改哪：最左 −10，中间 0，最右 +10" onclick="editVirtueAt(\''+vir+'\',event)"><div class="vbar"><i class="vfill" style="'+(n>=0?'left:50%;':'right:50%;left:auto;')+'width:'+w+'%;background:'+col+'"></i></div></div>'
       +'</div>';
   }
@@ -2507,15 +2576,17 @@ function renderVirtue(v,files,reasoning,tarot){
   }
 
   // ③ 一句话画像（只看最高 / 最低）
-  const flat=AXES.map(([vir,sin])=>({vir,sin,val:Number(axes[vir]||0)}));
+  const flat=AXES.filter(([vir])=>Object.hasOwn(axes,vir)&&Number.isFinite(Number(axes[vir]))).map(([vir,sin])=>({vir,sin,val:Number(axes[vir])}));
   const top=flat.slice().sort((a,b)=>b.val-a.val)[0];
   const low=flat.slice().sort((a,b)=>a.val-b.val)[0];
+  if(top && low && flat.some(x=>x.val!==0)){
   const topTxt=FACE_TOP[top.vir]||('偏「'+top.vir+'」');
   const lowTxt=Math.abs(low.val)<3?'没什么大毛病':(FACE_LOW[low.sin]||('偏「'+low.sin+'」'));
   h+='<div class="dex-h">她现在的样子</div>';
   h+='<div class="dex-face">'+esc(topTxt)+'，<em>'+esc(lowTxt)+'</em>。</div>';
   h+='<div class="dex-top">最高：'+esc(top.vir)+' '+(top.val>0?'+':'')+top.val
     +'　最低：'+esc(low.val<0?low.sin:low.vir)+' '+low.val+'</div>';
+  } else h+='<div class="sub">暂无可描述的德行偏向</div>';
 
   // ④ 离归零还要多久（三天回一格）
   const far=flat.filter(x=>x.val!==0).sort((a,b)=>Math.abs(b.val)-Math.abs(a.val)).slice(0,3);
@@ -2538,7 +2609,7 @@ function renderMotives(list, meta, files){
   let head='';
   const totalCount = (list||[]).length;
   if(meta){
-    head='<div class="sub" style="margin-bottom:8px">注意力 '+(meta.focus*100).toFixed(0)+'%（'+esc(meta.label)+'）'
+    head='<div class="sub" style="margin-bottom:8px">模型推导（含默认底分，非实测） · 注意力 '+(meta.focus*100).toFixed(0)+'%（'+esc(meta.label)+'）'
       +'　最多同时惦记 '+meta.cap+' 件'
       +'　目的寿命 ×'+meta.ttlFactor
       +'　<span style="color:var(--accent);font-weight:600">活跃目标 '+totalCount+' 件</span></div>';
@@ -2582,7 +2653,7 @@ function renderMotives(list, meta, files){
 }
 function renderFocus(f, files){
   if(!f) return el('focus').innerHTML='<div class="empty">读不到注意力数据</div>';
-  let h='<div class="big" style="color:var(--accent)">'+esc(f.platform||'—')+'</div><div class="sub">'+esc(String(f.current||'空闲'))+(f.sinceMin!=null?'　持续 '+mins(f.sinceMin):'')+'</div>';
+  let h='<div class="big" style="color:var(--accent)">'+esc(f.platform||'—')+'</div><div class="sub">'+esc(String(f.current||'暂无活动记录'))+(f.sinceMin!=null?'　持续 '+mins(f.sinceMin):'')+'</div>';
   if(f.errand) h+='<div class="chips" style="margin-top:6px"><span class="chip" style="background:rgba(57,208,168,.12);border:1px solid rgba(57,208,168,.3);color:#39d0a8">⚡ 当前进行中：'+esc(f.errand.what||'—')+(f.errand.ageMin!=null?'<em>（'+f.errand.ageMin+' 分钟前）</em>':'')+'</span></div>';
   h += freshLine(files,'current-activity.json','实时行为') || freshLine(files,'focus.json','注意力');
   el('focus').innerHTML=h;
@@ -2651,8 +2722,8 @@ wireButtons();
 async function tick(){
   try{
     const d=await (await fetch('/api/snapshot',{cache:'no-store'})).json();
-    el('br').textContent=d.bridge.alive?('桥接在线 PID '+d.bridge.pid):'桥接离线';
-    el('br').className='pill '+(d.bridge.alive?'ok':'bad');
+    el('br').textContent=d.bridge.alive===true?'桥接在线':d.bridge.alive===false?'桥接离线':'桥接状态未知';
+    el('br').className='pill '+(d.bridge.alive===true?'ok':d.bridge.alive===false?'bad':'');
     el('plat').textContent=d.focus?('平台 '+d.focus.platform):'';
     el('upd').textContent='更新 '+new Date(d.now).toLocaleTimeString('zh-CN',{hour12:false});
     el('fresh').textContent='数据：心情 '+ago(freshOf(d.files,'mood.json'))+' · 德行 '+ago(freshOf(d.files,'virtue.json'))+' · 行为 '+ago(freshOf(d.files,'mbti-behavior.jsonl'));
@@ -2679,7 +2750,7 @@ if(String(location.search||'').includes('clearanim=1')){
 tick(); setInterval(tick,3000);
 </script></body></html>`;
 
-export async function handlePanelRequest(req, res, { prefix = '/panel', brain = null } = {}) {
+export async function handlePanelRequest(req, res, { prefix = '/panel', brain = null, respectGuard = null, getBridgeStatus = null } = {}) {
   try {
     const url = new URL(req.url, 'http://127.0.0.1');
     let sub = url.pathname;
@@ -2696,7 +2767,7 @@ export async function handlePanelRequest(req, res, { prefix = '/panel', brain = 
 
     if (sub === '/api/snapshot') {
       let body = '{}';
-      try { body = JSON.stringify(snapshot()); } catch (e) { body = JSON.stringify({ error: String(e?.message || e) }); }
+      try { body = JSON.stringify(snapshot({ respectGuard, getBridgeStatus })); } catch (e) { body = JSON.stringify({ error: String(e?.message || e) }); }
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(body);
       return;
@@ -2719,7 +2790,14 @@ export async function handlePanelRequest(req, res, { prefix = '/panel', brain = 
       let out = { ok: false, error: 'unknown' };
       try {
         const rec = tarotReroll((m) => { try { fs.appendFileSync(PANEL_LOG, new Date().toISOString() + ' ' + m + '\n'); } catch {} });
-        out = rec && rec.disabled ? { ok: false, error: '牌灵开关是关着的，先打开' } : { ok: true, name: rec?.name, orientation: rec?.orientation, title: rec?.title };
+        if (rec?.disabled) out = { ok: false, error: '牌灵开关是关着的，先打开' };
+        else if (rec?.error || !rec?.name) out = { ok: false, error: '抽牌失败：' + (rec?.error || '未返回牌面') };
+        else {
+          const saved = readJson('tarot.json');
+          out = saved?.rerolled && saved.at === rec.at && saved.name === rec.name && saved.orientation === rec.orientation
+            ? { ok: true, name: rec.name, orientation: rec.orientation, title: rec.title }
+            : { ok: false, error: '抽牌结果未能保存' };
+        }
       } catch (e) { out = { ok: false, error: String(e?.message || e) }; }
       res.writeHead(out.ok ? 200 : 400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(JSON.stringify(out));
@@ -2734,7 +2812,10 @@ export async function handlePanelRequest(req, res, { prefix = '/panel', brain = 
     }
     if (sub === '/api/tarot' && req.method === 'POST') {
       let out = { ok: false, error: 'unknown' };
-      try { out = setTarotEnabled(url.searchParams.get('enabled') === '1'); } catch (e) { out = { ok: false, error: String(e?.message || e) }; }
+      try {
+        const enabled = url.searchParams.get('enabled');
+        out = enabled === '0' || enabled === '1' ? setTarotEnabled(enabled === '1') : { ok: false, error: 'enabled 必须是 0 或 1' };
+      } catch (e) { out = { ok: false, error: String(e?.message || e) }; }
       res.writeHead(out.ok ? 200 : 400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(JSON.stringify(out));
       return;
@@ -2753,67 +2834,63 @@ export async function handlePanelRequest(req, res, { prefix = '/panel', brain = 
         res.end(JSON.stringify({ ok: false, error: 'empty text' }));
         return;
       }
+      if (!brain || typeof brain.reply !== 'function') {
+        res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: '大脑不可用，未发送' }));
+        return;
+      }
       const now = Date.now();
       const chatFile = path.join(STATE, 'chat-tail.jsonl');
       const turnsFile = path.join(STATE, 'turns.jsonl');
-      
-      const inRec = { dir: 'in', text, at: now };
-      try { fs.appendFileSync(chatFile, JSON.stringify(inRec) + '\n', 'utf8'); } catch {}
 
       let reply = '';
-      if (brain && typeof brain.reply === 'function') {
-        try {
-          const r = await brain.reply({
-            key: 'private:578021239',
-            userId: '578021239',
-            userName: '老爸',
-            text,
-            situation: '老爸通过心智控制面板给你发来了消息。',
-          });
-          reply = r?.text || '';
-        } catch (e) {
-          reply = '（小鱼大脑正在思考中...）收到啦老爸！';
-        }
-      } else {
-        reply = '收到啦老爸！本鱼正在电脑前盯着面板呢~';
+      try {
+        const r = await brain.reply({
+          key: 'private:' + OWNER,
+          userId: OWNER,
+          userName: '老爸',
+          text,
+          situation: '老爸通过心智控制面板给你发来了消息。',
+        });
+        reply = r?.text || '';
+        if (!reply) throw new Error('empty reply');
+      } catch (e) {
+        res.writeHead(502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: '大脑未能回复' }));
+        return;
       }
-
+      const inRec = { dir: 'in', text, at: now };
       const outRec = { dir: 'out', text: reply, at: Date.now() };
       try {
-        fs.appendFileSync(chatFile, JSON.stringify(outRec) + '\n', 'utf8');
+        fs.appendFileSync(chatFile, JSON.stringify(inRec) + '\n' + JSON.stringify(outRec) + '\n', 'utf8');
         const turnRec = { t: now, where: 'private:578021239', who: 'Mew', text, reply };
         fs.appendFileSync(turnsFile, JSON.stringify(turnRec) + '\n', 'utf8');
-      } catch {}
+      } catch {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: '大脑已生成回复，但聊天记录未完全保存，请检查记录后再试', reply }));
+        return;
+      }
 
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ ok: true, reply }));
       return;
     }
     if (sub === '/api/respect/unblock' && req.method === 'POST') {
-      const uid = url.searchParams.get('uid');
-      if (!uid) {
-        res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'missing uid' }));
-        return;
+      let out;
+      let status = 200;
+      const uid = url.searchParams.get('uid') || '';
+      if (!/^\d+$/.test(uid)) { status = 400; out = { ok: false, error: '无效用户 ID' }; }
+      else if (!respectGuard || typeof respectGuard.unblock !== 'function') { status = 503; out = { ok: false, error: '未接入实时尊重守卫' }; }
+      else {
+        try {
+          const result = respectGuard.unblock(uid);
+          if (result.missing) { status = 404; out = { ok: false, error: '用户不存在' }; }
+          else out = { ok: true, name: result.removed[0].name || uid };
+        } catch { status = 500; out = { ok: false, error: '解除失败，状态未更新' }; }
       }
-      try {
-        const respectFile = path.join(STATE, 'respect.json');
-        const raw = JSON.parse(fs.readFileSync(respectFile, 'utf8') || '{}');
-        if (raw.users && raw.users[uid]) {
-          raw.users[uid].strikes = 0;
-          raw.users[uid].disliked = false;
-          raw.users[uid].level = '已解除';
-          raw.users[uid].lastAt = Date.now();
-          fs.writeFileSync(respectFile, JSON.stringify(raw, null, 2), 'utf8');
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-          res.end(JSON.stringify({ ok: true, name: raw.users[uid].name }));
-          return;
-        }
-      } catch (e) {
-        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: e.message }));
-        return;
-      }
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(out));
+      return;
     }
     if (sub === '/api/notebook') {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -2884,24 +2961,39 @@ export async function handlePanelRequest(req, res, { prefix = '/panel', brain = 
   }
 }
 
+// Standalone diagnostics and signal handling must not affect an embedding process.
+function panelLog(line) {
+  try { fs.appendFileSync(PANEL_LOG, new Date().toISOString() + ' ' + line + '\n'); } catch {}
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const server = http.createServer((req, res) => {
     handlePanelRequest(req, res, { prefix: '' });
   });
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log('[panel] http://0.0.0.0:' + PORT + ' (owner=' + (OWNER || '?') + ')');
+  const sockets = new Set();
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  let stopping = false;
+  const stop = signal => {
+    if (stopping) return;
+    stopping = true;
+    panelLog('收到 ' + signal + '，退出');
+    server.close(() => { process.exitCode = 0; });
+    for (const socket of sockets) socket.destroy();
+  };
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('uncaughtException', (e) => { panelLog('未捕获异常 :: ' + (e?.stack || e)); });
+  process.on('unhandledRejection', (e) => { panelLog('未处理的 Promise 拒绝 :: ' + (e?.stack || e)); });
+  panelLog('面板启动 PID ' + process.pid + ' 端口 ' + PORT);
+  // Standalone mode has no authentication: never expose it on the network.
+  // The embedded virtual-room listener is configured separately.
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log('[panel] http://127.0.0.1:' + PORT);
   });
 }
-
-// 2026-11-04：面板之前会毫无声息地死掉（一个请求抛异常就整个进程没了，且没有任何日志）。
-// 现在兜住：记日志、继续跑，别再让「打不开」变成无从查起的事。
-function panelLog(line) {
-  try { fs.appendFileSync(PANEL_LOG, new Date().toISOString() + ' ' + line + '\n'); } catch {}
-}
-process.on('uncaughtException', (e) => { panelLog('未捕获异常 :: ' + (e?.stack || e)); });
-process.on('unhandledRejection', (e) => { panelLog('未处理的 Promise 拒绝 :: ' + (e?.stack || e)); });
-process.on('SIGTERM', () => { panelLog('收到 SIGTERM，退出'); process.exit(0); });
-panelLog('面板启动 PID ' + process.pid + ' 端口 ' + PORT);
 
 
 

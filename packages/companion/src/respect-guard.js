@@ -12,6 +12,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const STRIKE_DECAY_MS = 7 * 24 * 60 * 60 * 1000;
 const DISLIKE_LEVELS = ['尴尬', '非常尴尬', '不悦', '严重警告', '讨厌'];
@@ -127,20 +128,31 @@ export function createRespectGuard({ file, log = () => {}, ownerUin = () => '' }
       targetId = latestDisliked || latestAny;
     }
     if (!targetId) return { removed: [], missing: true };
+    return unblock(targetId, now);
+  }
+
+  function unblock(targetId, now = Date.now()) {
+    if (!/^\d+$/.test(String(targetId ?? ''))) throw new Error('无效用户 ID');
+    const state = load();
+    if (!Object.hasOwn(state.users, targetId)) return { removed: [], missing: true };
     const u = normalizeUser(state.users[targetId]);
-    // 2026-10-30：解除只清「当前黑名单 + 次数」，永远保留 everDisliked。
-    // 老爸要的是「我原谅他，但她对这个人再也不会真开心」——不能嘴上原谅、账本全抹。
+    const next = { ...state, users: { ...state.users } };
     if (u.everDisliked) {
-      state.users[targetId] = {
-        name: u.name, strikes: 0, level: '', firstAt: u.firstAt, lastAt: now,
-        disliked: false, everDisliked: true, reason: 'everDisliked(已解除)',
-      };
+      next.users[targetId] = { name: u.name, strikes: 0, level: '', firstAt: u.firstAt, lastAt: now, disliked: false, everDisliked: true, reason: 'everDisliked(已解除)' };
     } else {
-      delete state.users[targetId];
+      delete next.users[targetId];
     }
-    save();
+    // Publish to memory only after the replacement file has been written and renamed.
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const temp = `${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.renameSync(temp, stateFile);
+    } finally {
+      try { fs.unlinkSync(temp); } catch {}
+    }
+    cache = next;
     pending.clear();
-    try { log(`[尊重] 老爸说原谅：${targetId}${u.name ? `（${u.name}）` : ''} 的记录已清空${u.everDisliked ? '（保留「曾经讨厌过」标签）' : ''}`); } catch {}
     return { removed: [{ userId: targetId, name: u.name, everDisliked: u.everDisliked }], at: now };
   }
 
@@ -321,5 +333,5 @@ export function createRespectGuard({ file, log = () => {}, ownerUin = () => '' }
     return true;
   }
 
-  return { handleIncoming, promptLine, clearNotice, snapshot, ownerUnlock, everDisliked, noteYinYang, clearYinYang };
+  return { handleIncoming, promptLine, clearNotice, snapshot, ownerUnlock, unblock, everDisliked, noteYinYang, clearYinYang };
 }

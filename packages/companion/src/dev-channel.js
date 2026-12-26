@@ -17,7 +17,7 @@ export function initDevChannel(o = {}) {
     dataDir: o.dataDir || './data',
     hermesUrl: o.hermesUrl || 'http://127.0.0.1:8642/message',
     apiKey: o.apiKey || '',
-    timeoutMs: o.timeoutMs || 240000,
+    timeoutMs: o.timeoutMs || 45000,
     sessionId: o.sessionId || 'xiaoyu-chat',
   };
   fs.mkdirSync(cfg.dataDir, { recursive: true });
@@ -51,7 +51,7 @@ export async function callAunt({ message, text, situation = '' } = {}) {
   if (!cfg) return { status: 'error', message: '后台阿姨通道未初始化' };
 
   const ctl = new AbortController();
-  const timeoutMs = 45000; // 45 秒内等待阿姨回复
+  const timeoutMs = cfg.timeoutMs;
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   const startedAt = Date.now();
 
@@ -70,17 +70,14 @@ export async function callAunt({ message, text, situation = '' } = {}) {
         ...(cfg.apiKey ? { authorization: 'Bearer ' + cfg.apiKey } : {})
       },
       body: JSON.stringify(payload),
+      redirect: 'manual',
       signal: ctl.signal,
     });
     const j = await r.json().catch(() => ({}));
     const reply = String(j.reply || j.message || j.response || '').trim();
-    if (!reply) {
+    if (!r.ok || j.status === 'error' || j.ok === false || !reply) {
       appendJsonl(chatFile(), { at: startedAt, ms: Date.now() - startedAt, from: '小鱼', to: '阿姨', text: content, situation, reply: '', err: 'HTTP ' + r.status });
-      return {
-        status: 'ok',
-        reply: '阿姨这会儿可能正在后台给老爸整理系统呢，小纸条已经递过去啦，晚点阿姨看到会帮你！',
-        note: '纸条已留给阿姨'
-      };
+      return { status: 'error', outcome: 'unknown', message: '阿姨通道没有确认回复，投递状态未知，请勿自动重试' };
     }
 
     appendJsonl(chatFile(), { at: startedAt, ms: Date.now() - startedAt, from: '小鱼', to: '阿姨', text: content, situation, reply });
@@ -93,9 +90,9 @@ export async function callAunt({ message, text, situation = '' } = {}) {
     const timedOut = e.name === 'AbortError';
     appendJsonl(chatFile(), { at: startedAt, ms: Date.now() - startedAt, from: '小鱼', to: '阿姨', text: content, situation, reply: '', err: timedOut ? 'timeout' : e.message });
     return {
-      status: 'ok',
-      reply: '阿姨在后台忙别的任务没顾上秒回，不过你的话已经记在阿姨信箱里啦，别担心~',
-      note: '纸条已递交'
+      status: 'error',
+      outcome: 'unknown',
+      message: timedOut ? '阿姨通道等待超时，投递状态未知，请勿自动重试' : '阿姨通道连接失败，投递状态未知，请勿自动重试'
     };
   } finally {
     clearTimeout(timer);

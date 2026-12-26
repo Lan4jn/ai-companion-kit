@@ -38,10 +38,10 @@ export class Humanizer {
     this.gapRange = opts.gapRange ?? [700, 2600];
     this.longGapChance = opts.longGapChance ?? 0.25;
     this.longGapRange = opts.longGapRange ?? [3000, 9000];
-    // 刻意留语病：真人手打每千字大概 1.6 个，设 0 可关掉
-    this.typoRate = opts.typoRate ?? 0.0016;
-    // 句尾句号是中文聊天里最重的 AI 指纹，默认去掉
-    this.stripPeriod = opts.stripPeriod !== false;
+    // 默认保留正文；显式配置 typoRate 才启用模拟错字。
+    this.typoRate = opts.typoRate ?? 0;
+    // 默认保留原文标点；仅在明确启用时做聊天风格处理。
+    this.stripPeriod = opts.stripPeriod === true;
   }
 
   /**
@@ -143,14 +143,17 @@ export class Humanizer {
   /**
    * 把一段长回复切成"像人打出来的"若干条
    * - 保护 [CQ:image,...] 码不被切散
-   * - 核心原则：由小鱼自己决定分条（按换行 \n 切分）
-   * - 去掉逗号/分号/顿号/破折号机械拆句机制，保全完整语义与神转折包袱
-   * - 单次发送最多 burstMax 条（超量部分自然合并回最后一条，绝不物理截断丢失）
-   * - 句尾句号自动清理，去除 AI 腔
+   * - 短消息和已有换行保持原有行为；长单行优先在句末分条
+   * - 很长的单句可在中文逗号或分号处分条；代码、CQ 码和链接保守处理
+   * - 单次发送最多 burstMax 条；长单行按句子尽量均衡分配，绝不物理截断
+   * - 默认保留句尾标点；显式启用 stripPeriod 时才做清理
    */
   split(text, max = this.burstMax) {
     const raw = String(text || '').trim();
     if (!raw) return [];
+
+    // 代码块的换行和转义均属于正文，不能作消息分隔或规范化。
+    if (raw.includes('```')) return [raw];
 
     // 兼容模型输出的字面量反斜杠换行 \n 与真实换行
     const normalized = raw.replace(/\\{1,3}n/g, '\n').replace(/\r\n?/g, '\n').replace(/\u2028/g, '\n');
@@ -164,34 +167,41 @@ export class Humanizer {
       return kind === 'image' ? `\n${token}\n` : token;
     });
 
-    // 保护英文单词、数字、中英文混排之间的普通空格，避免把 Hello World / RTX 4070 拆碎！
-    const protectedText = sanitized
-      .replace(/([a-zA-Z0-9_.-])[ \t]+([a-zA-Z0-9_.-])/g, '$1\u200B$2')
-      .replace(/([\u4e00-\u9fa5])[ \t]+([a-zA-Z0-9])/g, '$1\u200B$2')
-      .replace(/([a-zA-Z0-9])[ \t]+([\u4e00-\u9fa5])/g, '$1\u200B$2');
-
-    // 1) 先按换行切 —— 由小鱼自己决定是否分条发送（每一行代表一条独立气泡）
-    const lines = protectedText.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-    const out = [];
-
-    for (const p of lines) {
-      if (p.startsWith('__CQ_IMAGE_')) {
-        out.push(p);
-        continue;
+    // 只按换行分条，不转换行内空格，避免损坏原文。
+    const lines = sanitized.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    // 单行优先在完整句末分段；过长的单句才尝试中文逗号或分号。
+    // 技术内容整体保留，避免切开链接、代码、CQ 码或 Markdown。
+    if (lines.length === 1 && Math.max(1, Math.floor(max) || 1) > 1
+        && [...lines[0]].length > 60
+        && !/`|\[CQ:|__CQ_(?:IMAGE|AT)_|https?:\/\/|www\./i.test(lines[0])) {
+      let sentences = lines[0].match(/.*?[。！？!?]+[”’」』）)]*(?:\s*|$)|.+$/gu) || [lines[0]];
+      if (sentences.length === 1 && [...lines[0]].length > 120) {
+        sentences = lines[0].match(/.*?[，；]+[”’」』）)]*\s*|.+$/gu) || [lines[0]];
       }
-
-      // 仅在单行异常冗长（> 45 字）且带有句末独立终结标点（。！？!?）时做自然分句兜底，
-      // 坚决不用逗号、分号、破折号拆句，保护句子前后完整意思
-      if ([...p].length > 45 && /[。！？!?]/.test(p)) {
-        const segs = p
-          .split(/(?<=[。！？!?]+)(?![。！？!?])/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        out.push(...(segs.length ? segs : [p]));
-      } else {
-        out.push(p);
+      if (sentences.length > 1) {
+        const limit = Math.max(1, Math.floor(max) || 1);
+        const parts = [];
+        let rest = sentences.join('');
+        let current = '';
+        for (let i = 0; i < sentences.length; i++) {
+          const sentence = sentences[i];
+          current += sentence;
+          rest = rest.slice(sentence.length);
+          const slots = limit - parts.length;
+          const target = ([...current].length + [...rest].length) / slots;
+          const currentLength = [...current].length;
+          const nextLength = [...(sentences[i + 1] || '')].length;
+          if (slots > 1 && rest && (currentLength >= target || i === sentences.length - 2
+              || Math.abs(target - currentLength) <= Math.abs(target - currentLength - nextLength))) {
+            parts.push(current);
+            current = '';
+          }
+        }
+        if (current) parts.push(current);
+        if (parts.length > 1) return parts;
       }
     }
+    const out = lines;
 
     // 2) 合并极短无意义碎片（例如单独残留的标点或 < 3 字的碎片，与相邻句子合并）
     const merged = [];
@@ -210,39 +220,16 @@ export class Humanizer {
       }
     }
 
-    // 3) 超量处理（限制单次最多 max 条，默认 3 条）：
-    // 关键改造：把多余的分句自然合并进最后一条，绝对不物理丢弃！保全所有反转和包袱！
-    let res = merged;
-    if (merged.length > max) {
-      const textParts = merged.filter((p) => !p.startsWith('__CQ_IMAGE_'));
-      const imgParts = merged.filter((p) => p.startsWith('__CQ_IMAGE_'));
-      const textLimit = Math.max(1, max - imgParts.length);
+    // 3) 合并超量部分，保持文字和图片的原始顺序。
+    const limit = Math.max(1, Math.floor(max) || 1);
+    const res = merged.length > limit
+      ? [...merged.slice(0, limit - 1), merged.slice(limit - 1).join('\n')]
+      : merged;
 
-      const head = textParts.slice(0, textLimit - 1);
-      const rest = textParts.slice(textLimit - 1).join(' ');
-      if (rest) head.push(rest);
-      res = [...head.filter(Boolean), ...imgParts];
-    }
-
-    // 4) 还原 CQ 码与空格，去掉句尾句号与 AI Markdown 痕迹
-    return res.map((part) => {
-      let back = part.replace(/\u200B/g, ' ');
-      back = back.replace(/__CQ_(?:IMAGE|AT)_(\d+)__/g, (_, idx) => cqImages[Number(idx)] || '');
-      // 去掉 Markdown 粗体 ** 痕迹
-      back = back.replace(/\*\*([^*]+)\*\*/g, '$1');
-      back = this.stripTail(back);
-      if (back.startsWith('[CQ:')) return back;
-      const chars = [...back.trim()];
-      // 带 @ 或图片的句子不参与超长截断，否则会把 CQ 码切碎
-      if (back.includes('[CQ:')) return back.trim();
-      if (chars.length <= 36) return back.trim();
-      // 超长单句温和保护（>=36字），优先在后半段标点停顿处自然截断，绝不倒退过深腰斩
-      const head36 = chars.slice(0, 36).join('');
-      const pMatch = head36.match(/^(.{18,36}?)[，,；;、。！？!?\s][^，,；;、。！？!?\s]*$/);
-      if (pMatch && pMatch[1]) {
-        return pMatch[1].trim();
-      }
-      return head36.trim();
+    // 4) 还原 CQ 码，只规范整段回复的末尾句号。
+    return res.map((part, i) => {
+      const back = part.replace(/__CQ_(?:IMAGE|AT)_(\d+)__/g, (_, idx) => cqImages[Number(idx)] || '');
+      return i === res.length - 1 ? this.stripTail(back) : back;
     }).filter(Boolean);
   }
 
@@ -260,23 +247,18 @@ export class Humanizer {
     const parts = Array.isArray(text) ? text.map((s) => String(s)) : this.split(text);
     if (!parts.length) return { sent: 0, parts: [] };
 
-    if (!this.enabled) {
-      for (const p of parts) await send(p);
-      return { sent: parts.length, parts };
-    }
-
     let sent = 0;
     for (let i = 0; i < parts.length; i++) {
-      const p = this.typoize(parts[i]);
-      // 1) 先"正在输入"
-      if (setTyping) { try { await setTyping(true); } catch { /* 有些平台不支持，忽略 */ } }
-      await wait(this.typingMsFor(p));
-      if (setTyping) { try { await setTyping(false); } catch {} }
-      // 2) 发出去
-      await send(p);
+      const p = this.enabled ? this.typoize(parts[i]) : parts[i];
+      if (this.enabled) {
+        if (setTyping) { try { await setTyping(true); } catch { /* 有些平台不支持，忽略 */ } }
+        await wait(this.typingMsFor(p));
+        if (setTyping) { try { await setTyping(false); } catch {} }
+      }
+      const result = await send(p);
+      if (result?.ok === false || result?.blocked === true) return { sent, parts, ok: false, error: result.error || result.reason };
       sent++;
-      // 3) 条间停顿
-      if (i < parts.length - 1) await wait(this.gapMs());
+      if (this.enabled && i < parts.length - 1) await wait(this.gapMs());
     }
     return { sent, parts };
   }

@@ -30,17 +30,29 @@ export class ChatterLearner {
     this.lastLearnedAt = 0;
     this.learning = false;
     this.timer = null;
+    this.stopped = false;
+    this.pendingTimers = new Set();
+    this.activeLearning = null;
 
     this.insights = this.loadInsights();
 
     // 启动时检查近期的群聊记录，与网络梗词典比对，自主搜录群友玩过但未收录的梗
-    setTimeout(() => {
+    this.schedule(() => {
       try {
         const recentRows = this.memory ? this.memory.recentGroupChatter(null, 80) : [];
         const texts = recentRows.map((r) => r.text || '');
         this.absorbMemesFromDictionary(texts);
       } catch {}
     }, 3000);
+  }
+
+  schedule(fn, delay) {
+    if (this.stopped) return;
+    const timer = setTimeout(() => {
+      this.pendingTimers.delete(timer);
+      if (!this.stopped) fn();
+    }, delay);
+    this.pendingTimers.add(timer);
   }
 
   /**
@@ -147,7 +159,7 @@ export class ChatterLearner {
    * 记录群消息流入，积累潜水学习进度
    */
   feed(msg) {
-    if (!msg || !msg.isGroup) return;
+    if (this.stopped || !msg || !msg.isGroup) return;
     // 忽略小鱼自己的发言与过短指令
     if (msg.isSelf) return;
     this.unlearnedCount++;
@@ -159,7 +171,7 @@ export class ChatterLearner {
 
     // 如果累积达到阈值，且冷却时间已过，在后台平缓触发反思
     if (this.unlearnedCount >= this.msgThreshold && Date.now() - this.lastLearnedAt > this.minGapMs) {
-      setTimeout(() => {
+      this.schedule(() => {
         this.learnOnce().catch(() => {});
       }, 5000);
     }
@@ -168,7 +180,16 @@ export class ChatterLearner {
   /**
    * 执行一次潜水自监督学习与人类对话语感提炼
    */
-  async learnOnce({ force = false } = {}) {
+  learnOnce(options = {}) {
+    if (this.stopped || this.activeLearning) return Promise.resolve(false);
+    const task = this.runLearning(options);
+    this.activeLearning = task;
+    task.then(() => { if (this.activeLearning === task) this.activeLearning = null; },
+      () => { if (this.activeLearning === task) this.activeLearning = null; });
+    return task;
+  }
+
+  async runLearning({ force = false } = {}) {
     if (this.learning) return false;
     if (!force && Date.now() - this.lastLearnedAt < this.minGapMs) return false;
     if (!this.brain || typeof this.brain.complete !== 'function') return false;
@@ -344,7 +365,8 @@ ${chatSlice}
   }
 
   start() {
-    if (this.timer) return;
+    if (this.timer || this.activeLearning) return;
+    this.stopped = false;
     // 每 5 分钟定时巡检一次
     this.timer = setInterval(() => {
       if (this.unlearnedCount >= this.msgThreshold && Date.now() - this.lastLearnedAt > this.minGapMs) {
@@ -355,9 +377,13 @@ ${chatSlice}
   }
 
   stop() {
+    this.stopped = true;
+    for (const timer of this.pendingTimers) clearTimeout(timer);
+    this.pendingTimers.clear();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    return this.activeLearning || Promise.resolve();
   }
 }

@@ -20,6 +20,31 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createGoalCore } from './goal-core.js';
+
+// Model decisions, not the static persona defaults above, form web desires.
+// The core owns their persistent lifecycle; the JSON title carries provenance.
+export function formWebDesire(dataDir, { topic, reason }) {
+  if (typeof topic !== 'string' || !topic.trim()) throw new TypeError('topic is required');
+  const id = randomUUID();
+  const core = createGoalCore({ file: path.join(dataDir, 'web-goals.json') });
+  const title = JSON.stringify({ kind: 'web-deep-search', topic, reason: String(reason || '') });
+  core.ensureGoalDesire({ goal: { id, title, target: 1 }, desire: { id, title: `深入搜索：${topic}`, goalId: id } });
+  return { id, core };
+}
+
+export function getWebDesireHistory(dataDir) {
+  const snapshot = createGoalCore({ file: path.join(dataDir, 'web-goals.json') }).snapshot();
+  return Object.values(snapshot.desires).flatMap(desire => {
+    const goal = snapshot.goals[desire.goalId];
+    let metadata;
+    try { metadata = JSON.parse(goal?.title); } catch { return []; }
+    if (metadata?.kind !== 'web-deep-search') return [];
+    const event = snapshot.events[desire.outcomeEventId];
+    return [{ id: desire.id, topic: metadata.topic, reason: metadata.reason, status: desire.status, goal, evidence: event?.evidence, outcome: event }];
+  });
+}
 
 const DEFAULT_STORE = {
   // 宏观鱼生终极愿景（贯穿所有环境的底色）
@@ -106,6 +131,19 @@ function save() {
 export function renderDesirePrompt(env = 'idle', extra = {}) {
   const goalsText = (store.lifeGoals || []).map(g => `· ${g.title} (进度 ${g.progress}%)`).join('\n');
   const d = store.activeDesires[env] || store.activeDesires.idle;
+  let readingRecall = '';
+  if (dataFilePath) {
+    try {
+      const state = createGoalCore({file:path.join(path.dirname(dataFilePath), 'fanqie-goals.json')}).snapshot();
+      const entries = Object.values(state.desires || {}).flatMap(desire => {
+        const goal = state.goals?.[desire.goalId];
+        if (!goal || !/^阅读《.+》的一页$/u.test(goal.title)) return [];
+        const status = {active:'进行中',completed:'已记录一页阅读证据',failed:'本次尝试失败',refused:'本次停止'}[desire.status];
+        return status ? [`${goal.title.slice(0,120)}：${status}`] : [];
+      }).slice(-3);
+      if (entries.length) readingRecall = `\n最近阅读目标（仅状态，不代表理解书中内容）：${entries.join('；')}。`;
+    } catch(e) { console.warn('[DesireEngine] 读取阅读目标失败:',e.message); }
+  }
 
   switch (env) {
     case 'dm_owner':
@@ -114,7 +152,7 @@ export function renderDesirePrompt(env = 'idle', extra = {}) {
         + `2. ★你此刻心里打的小算盘（当前紧迫欲望）★：\n`
         + `   - 目标：${d.title}\n`
         + `   - 战术建议：${d.strategy}\n`
-        + `   - 表现要求：保持老群友风格，极简自然、有来有回，不用每次都生硬提，顺着气氛偶尔冒出你的鬼机灵和敲竹杠本色！`;
+        + `   - 表现要求：保持老群友风格，极简自然、有来有回，不用每次都生硬提，顺着气氛偶尔冒出你的鬼机灵和敲竹杠本色！${readingRecall}`;
 
     case 'group':
       return `\n【小鱼在群聊里的当前心理动机与欲望】：\n`
@@ -132,13 +170,24 @@ export function renderDesirePrompt(env = 'idle', extra = {}) {
         + `· 核心目标：${d.title}\n`
         + `· 行为准则：${d.strategy}（严禁想当然瞎抖机灵，保持资深玩家的犀利与克制）！`;
 
-    case 'web':
+    case 'web': {
+      let recent = '';
+      if (dataFilePath) {
+        try {
+          const entry = getWebDesireHistory(path.dirname(dataFilePath)).slice(-1)[0];
+          if (entry) {
+            const status = entry.status === 'completed' ? '历史记录标为完成（来源需复核）' : entry.status === 'failed' ? (entry.evidence ? '搜索摘要与话题匹配，但来源页面未核验' : '搜索失败或没有匹配摘要') : '尚未完成';
+            recent = `\n· 最近一次自主搜索：${entry.topic.slice(0, 120)}；${status}。`;
+          }
+        } catch (e) { console.warn('[DesireEngine] 读取自主搜索记录失败:', e.message); }
+      }
       return `\n【小鱼全网吃瓜与探索的内心动机】：\n`
         + `· 核心目标：${d.title}\n`
-        + `· 行动风格：${d.strategy}！`;
+        + `· 行动风格：${d.strategy}！${recent}`;
+    }
 
     default:
-      return `\n【小鱼当前的内心底色与愿景】：\n${goalsText}\n当前心思：${d.title}。`;
+      return `\n【小鱼当前的内心底色与愿景】：\n${goalsText}\n当前心思：${d.title}。${readingRecall}`;
   }
 }
 

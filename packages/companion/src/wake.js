@@ -137,6 +137,10 @@ export class Waker {
   shouldWake(msg) {
     const c = this.getConfig(msg.key);
     const text = String(msg.text || '');
+    // Media markers can follow a real question, obscuring its sentence ending.
+    // Keep media-only messages intact for the ordinary acknowledgement filter.
+    const withoutMedia = text.replace(/\[(?:图片|表情包|表情|视频|语音|文件)\]/g, '').trim();
+    const closureText = withoutMedia || text;
     const uid = String(msg.userId || '');
     const isOwner = this.ownerIds.includes(uid);
 
@@ -148,13 +152,36 @@ export class Waker {
 
     const { hitName: directlyCalledName, cleaned: cleanedText } = this.findDirectNameCall(text, msg);
     const directlyCalled = Boolean(msg.isAtMe || msg.isQuoteMe || msg.isPoke || directlyCalledName);
+    // Only images in the current OneBot message count: `images` also contains
+    // attachments extracted from quoted and forwarded messages.
+    const ownerGroupImage = isOwner && msg.isGroup && !directlyCalled &&
+      (Array.isArray(msg.raw) ? msg.raw.some(s => s?.type === 'image' || s?.type === 'mface') :
+        typeof msg.raw === 'string' ? /\[CQ:(?:image|mface)(?:,|\])/.test(msg.raw) :
+          Array.isArray(msg.images) && msg.images.length > 0);
 
     // 0. 话题专注锁定检查 (Topic Focus Tracker):
     // 如果该群当前正处于 3 分钟话题专注锁定中：
     if (msg.isGroup && this.topicTracker) {
-      const lockVerdict = this.topicTracker.checkMessage(msg, isOwner, directlyCalled);
+      const lockVerdict = this.topicTracker.checkMessage(msg, isOwner && !ownerGroupImage, directlyCalled);
       if (lockVerdict.inLock) {
         if (lockVerdict.wake) {
+          // Direct calls and the owner retain priority. A relevant group topic
+          // is only an opportunity to join, not a command to answer every turn.
+          if (lockVerdict.reason === 'topic-priority-override') {
+            return { wake: true, reason: lockVerdict.reason, topic: lockVerdict.topic };
+          }
+          const closure = classifyMessage(closureText);
+          if (closure.kind === 'ack' || closure.kind === 'silence') {
+            return { wake: false, reason: 'conversation-closure-ack', topic: lockVerdict.topic };
+          }
+          const hour = new Date().getHours();
+          if (hour >= 1 && hour < 9) {
+            return { wake: false, reason: 'quiet-hours', topic: lockVerdict.topic };
+          }
+          const probability = Number(c.topicInterestProbability ?? c.probability);
+          if (!(probability > 0 && Math.random() < probability)) {
+            return { wake: false, reason: 'topic-focus-listening', topic: lockVerdict.topic };
+          }
           return { wake: true, reason: lockVerdict.reason, topic: lockVerdict.topic };
         } else {
           return { wake: false, reason: lockVerdict.reason, topic: lockVerdict.topic };
@@ -165,7 +192,7 @@ export class Waker {
     // 1. 主人（老爸）说话判定：
     // 私聊中每条必醒；群聊中若开启了 ownerMustCall，没叫小鱼时当背景潜水；
     // 若未开启 ownerMustCall（如熟人小群），老爸说话时小鱼可主动搭腔，但在发言冷却期内且未被明确呼叫时保持礼貌倾听
-    if (isOwner && c.mode !== 'active') {
+    if (isOwner && !ownerGroupImage && c.mode !== 'active') {
       if (msg.isGroup) {
         if (c.ownerMustCall && !directlyCalled) {
           return { wake: false, reason: 'owner-chatting-with-group' };
@@ -192,7 +219,7 @@ export class Waker {
 
     // 2.5 拟真对话收尾过滤：群聊中未被直接呼叫时，对方单纯附和（“嗯/好/666/收到”）或纯标点绝对不插话
     if (msg.isGroup && !directlyCalled) {
-      const closureType = classifyMessage(text);
+      const closureType = classifyMessage(closureText);
       if (closureType.kind === 'ack' || closureType.kind === 'silence') {
         return { wake: false, reason: 'conversation-closure-ack' };
       }
@@ -260,7 +287,7 @@ export class Waker {
     const b = this.buffers.get(key);
     if (!b) return [];
     const items = b.items;
-    b.items = [];
+    this.buffers.delete(key);
     return items;
   }
 

@@ -20,6 +20,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isVideoDiary, validBiliFeeling, renderBiliFeeling } from './bili-feeling-memory.js';
 
 export class Memory {
   /**
@@ -296,7 +297,7 @@ export class Memory {
   /**
    * 记录一条生活日记/事件经历到持久化记忆中
    */
-  logDiary({ category = '日常', activity = '', details = '', mood = '' }) {
+  logDiary({ category = '日常', activity = '', details = '', mood = '', biliFeeling = null }) {
     const rec = {
       t: Date.now(),
       category: String(category).slice(0, 20),
@@ -304,14 +305,13 @@ export class Memory {
       details: String(details).slice(0, 150),
       mood: String(mood).slice(0, 150),
     };
+    if (biliFeeling && validBiliFeeling({ ...rec, biliFeeling })) rec.biliFeeling = biliFeeling;
     if (!rec.activity && !rec.details) return;
     try {
       const diaryFile = path.join(this.dir, 'diary.jsonl');
       fs.appendFileSync(diaryFile, JSON.stringify(rec) + '\n', 'utf8');
-      const lines = fs.readFileSync(diaryFile, 'utf8').trim().split('\n');
-      if (lines.length > 200) {
-        fs.writeFileSync(diaryFile, lines.slice(-150).join('\n') + '\n', 'utf8');
-      }
+      // Preserve historical diary entries; they may lack verifiable provenance,
+      // but adding a new entry must not silently delete them.
     } catch {}
   }
 
@@ -332,16 +332,32 @@ export class Memory {
   /**
    * 渲染为提示词文本注入大脑
    */
-  renderDiary(n = 6) {
-    const list = this.recentDiary(n);
+  renderDiary(n = 6, { includeBiliFeelings = false } = {}) {
+    const list = this.recentDiary(1000).filter(r => !isVideoDiary(r) || (includeBiliFeelings && validBiliFeeling(r))).slice(-n);
     if (!list.length) return '';
     const lines = list.map(r => {
-      const d = new Date(r.t);
-      const timeStr = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-      return `· ${timeStr} [${r.category}] ${r.details}（${r.mood}）`;
+      if (isVideoDiary(r)) return `· ${renderBiliFeeling(r)}`;
+      const d = new Date(r.t ?? r.at);
+      const timeStr = Number.isFinite(d.getTime()) ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '时间未知';
+      const details = r.details ?? [r.activity, r.title ? `《${r.title}》` : ''].filter(Boolean).join(' ');
+      const mood = r.mood ?? r.thought ?? '';
+      return `· ${timeStr} [${r.category || '生活'}] ${details || ''}${mood ? `（${mood}）` : ''}`;
     });
     return '【小鱼的生活经历日记（你今天真实经历过的点滴，有真实回忆）】\n' + lines.join('\n')
       + '\n（老爸或群友问起你今天干嘛了、之前在玩啥，你可以自然调取这些真实记忆如实分享）\n';
+  }
+
+  recallBiliFeelings(query, n = 3) {
+    const raw = String(query || '');
+    const q = raw.toLowerCase();
+    if (!q) return '';
+    const bvTokens = raw.match(/BV[A-Za-z0-9]*/gi) || [];
+    if (bvTokens.some(token => !/^BV[A-Za-z0-9]{10}$/.test(token))) return '';
+    const general = /^(?:你|小鱼)?(?:最近|这几天|今天)(?:在)?(?:b站|bilibili)(?:有什么|有啥|看了什么)(?:感兴趣|喜欢|好玩|好看|有趣|感想|视频|的|？|\?)*[？?。！!]*$/i.test(q.replace(/\s/g, ''));
+    const rows = this.recentDiary(1000).filter(r => validBiliFeeling(r) &&
+      (bvTokens.length ? bvTokens.includes(r.biliFeeling.bvid) :
+        general || (r.biliFeeling.quote.length >= 4 && q.includes(r.biliFeeling.quote.toLowerCase())))).slice(-n);
+    return rows.map(renderBiliFeeling).join('\n');
   }
 
   // ── 群聊潜水与群上下文记忆 ─────────────────────────────────

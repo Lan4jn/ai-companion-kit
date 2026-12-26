@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { phoneMutex } from './phone-mutex.js';
+import { phoneMutex, assertPhoneLock } from './phone-mutex.js';
 import { lockPhoneForUserAction, unlockPhoneForUserAction, getPhoneLivingStatus } from './phone-living.js';
+import { cleanAllToolArtifacts } from './safety.js';
 import { synthesize } from './tts.js';
 import { pickSticker, readStickerBase64, markUsed, stickerStats, extractFromVideo, addSticker } from './stickers.js';
 import { readGroupChat, enqueueGroupMessage } from './group-bridge.js';
@@ -53,6 +54,7 @@ export async function getAdbTarget() {
       return CURRENT_SERIAL;
     }
     // 自动重连老爸手机
+    assertPhoneLock();
     await execFileAsync('adb', ['connect', '192.168.31.205:5555'], { timeout: 3000 }).catch(() => {});
   } catch {}
   return CURRENT_SERIAL || '192.168.31.205:5555';
@@ -64,6 +66,7 @@ export async function getAdbTarget() {
 async function adb(args, { timeout = 30000, serial = true } = {}) {
   const target = await getAdbTarget();
   const full = serial && target ? ['-s', target, ...args] : args;
+  assertPhoneLock();
   try {
     const { stdout, stderr } = await execFileAsync('adb', full, {
       timeout,
@@ -512,7 +515,15 @@ export const PHONE_TOOLS = [
           },
           emotion: {
             type: 'string',
-            description: '必填！发这条语音时你想表达的具体语气与情绪（火山引擎大模型会实时据此渲染声调起伏、尾音与气声；如果不带情绪就会变成平淡念稿！）。例如：“极度甜美撒娇、软糯拖长尾音”、“受委屈难过、抽泣带哭腔”、“傲娇轻哼、带一点点羞恼”、“被逗乐了忍不住笑出声”、“犯困懒洋洋”、“温柔体贴”等。由你根据当前心情与对话情景自主决定！'
+            description: '结合刚才的对话、所处环境、你此刻的心情和这句话的意思，简短描述适度自然的语气和节奏。安慰时不要硬装开心，轻松时也不必刻意表演；不写思考过程或私密对话。合成效果取决于引擎。'
+          },
+          voice_emotion: {
+            type: 'string', enum: ['natural', 'angry', 'sad', 'cry', 'shout', 'happy', 'gentle'],
+            description: '结合这句话与对话语境选择情绪：普通说话选 natural；悲伤不等于哭，生气不等于喊。仅确实有哭腔或愤怒喊叫时选 cry 或 shout。请与 intensity 一起填写，勿强行表演。'
+          },
+          intensity: {
+            type: 'string', enum: ['mild', 'medium', 'strong', 'stronger'],
+            description: '根据真实语境和这句话的情绪选择：轻微 mild、明显 medium、强烈 strong、特别强烈 stronger；用户偏好明显情绪，但日常平静不必硬加戏。happy 的 stronger 带明显笑意，仅非常开心且笑声合适时选；哭泣只在确实需要时选 cry。'
           }
         },
         required: ['text', 'emotion']
@@ -1016,11 +1027,32 @@ async function executePhoneToolUnlocked(name, args = {}, context = {}) {
           : { status: 'error', message: r.error };
       }
       case 'voice_say': {
-        const sayText = String(args.text || '').trim();
+        const sayText = cleanAllToolArtifacts(String(args.text || '').replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi, '').replace(/（（[\s\S]*?(?:））|$)/g, '').replace(/\(\([\s\S]*?(?:\)\)|$)/g, '')).trim();
         if (!sayText) return { status: 'error', message: '没有要说的内容' };
         const style = String(args.style || 'cute').trim();
-        const emotion = String(args.emotion || '').trim();
-        const res = await synthesize(sayText, { style, emotion, dir: './data/voice' });
+        const emotion = cleanAllToolArtifacts(String(args.emotion || context.voiceMood || '')).slice(0, 100).trim();
+        const moodMap = {
+          '甜美开心、带轻快笑意': 'happy', '假装生气的小娇哼、微恼': 'angry',
+          '委屈受挫、带一点软软的抽泣鼻音': 'sad', '干脆犀利、气势汹汹': 'angry',
+          '被哄好后的软糯娇嗔、轻笑释怀': 'gentle'
+        };
+        const allowed = ['natural', 'angry', 'sad', 'cry', 'shout', 'happy', 'gentle'];
+        const aliases = { '生气': 'angry', '愤怒': 'angry', '难过': 'sad', '伤心': 'sad', '哭': 'sad', '开心': 'happy', '高兴': 'happy', '温柔': 'gentle', '轻声': 'gentle', '自然': 'natural' };
+        const explicit = allowed.includes(args.emotion) ? args.emotion : aliases[args.emotion];
+        // Map only unambiguous descriptions locally; never send the description to Fish.
+        const description = emotion.toLowerCase();
+        const candidates = [
+          ['angry', /生气|愤怒|恼火|angry/],
+          ['sad', /难过|伤心|悲伤|委屈|sad/],
+          ['happy', /开心|高兴|快乐|喜悦|happy/],
+          ['gentle', /温柔|轻声|gentle/],
+        ].filter(([, pattern]) => pattern.test(description));
+        const inferred = /不(?:要|是|太|必)?(?:开心|高兴|快乐|生气|愤怒|难过|伤心|悲伤|温柔)|别(?:开心|生气|哭)/.test(description)
+          ? '' : candidates.length === 1 ? candidates[0][0] : '';
+        const voiceEmotion = allowed.includes(args.voice_emotion) ? args.voice_emotion
+          : (explicit || (args.emotion ? (inferred || 'natural') : (moodMap[context.voiceMood] || 'natural')));
+        const intensity = ['mild', 'medium', 'strong', 'stronger'].includes(args.intensity) ? args.intensity : 'mild';
+        const res = await synthesize(sayText, { style, emotion, voiceEmotion, intensity, dir: './data/voice' });
         if (!res.ok) return { status: 'error', message: '语音生成失败：' + res.error };
         return {
           status: 'success',

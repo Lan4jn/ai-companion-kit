@@ -1,3 +1,4 @@
+import { biliPrivacyBlock } from './bili-privacy.js';
 /**
  * 用真浏览器看视频。
  *
@@ -61,6 +62,103 @@ function cookieList(cred) {
  * @param {object} opts  {seconds=20, rate=2, screenshot=false}
  * @returns {Promise<{ok:boolean, watched?:number, duration?:number, shot?:string, error?:string}>}
  */
+export function playbackEvidence({ start, end, played }) {
+  if (![start, end, played].every(Number.isFinite) || played <= 0 || end <= start) return 0;
+  return Math.min(played, end - start);
+}
+
+export function continuousPlaybackEvidence(samples, interrupted = false) {
+  if (interrupted || !Array.isArray(samples) || samples.length < 2) return { complete: false };
+  const first = samples[0], last = samples.at(-1);
+  if (!Number.isFinite(first.duration) || first.duration <= 0 || !Number.isFinite(first.rate) || first.rate <= 0 || first.time < 0 || first.time > 0.15) return { complete: false };
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i], prev = samples[i-1];
+    if (![s.time, s.wall, s.duration, s.rate].every(Number.isFinite) || s.identity !== true || s.seeking || (s.paused && !s.ended) || s.duration <= 0 || Math.abs(s.duration-first.duration) > 1 || s.time < 0 || s.time > s.duration + 0.15 || s.rate!==first.rate) return { complete: false };
+    if (prev && (s.wall <= prev.wall || s.wall - prev.wall > 1 || s.time < prev.time - 0.05 || s.time - prev.time > (s.wall-prev.wall)*first.rate + 0.3)) return { complete: false };
+  }
+  return { complete: Boolean(last.ended && last.time >= last.duration - 0.15 && last.time - first.time <= (last.wall - first.wall) * first.rate + 0.3), start: first.time, end: last.time, duration: last.duration };
+}
+
+// Record in an evaluation closure and catch native ended before target autoplay handlers.
+export async function watchVideoPage(page, { seconds = 20, rate = 2 } = {}) {
+  const trace = await page.evaluate(async ({ seconds, rate }) => {
+    const v = document.querySelector('video');
+    if (!v) return null;
+    // Let the page finish its initial player setup before taking ownership.
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const until = performance.now() + 30000;
+    let stableSince = 0, previous = '';
+    while (performance.now() < until) {
+      const key = `${v.currentSrc || v.src}|${v.duration}`;
+      const ready = v.isConnected && document.querySelectorAll('video').length === 1 && document.querySelector('video') === v && (v.currentSrc || v.src) && Number.isFinite(v.duration) && v.duration > 0 && v.readyState >= 2 && !v.seeking;
+      if (!ready || key !== previous) { stableSince = 0; previous = key; }
+      else if (!stableSince) stableSince = performance.now();
+      if (stableSince && performance.now() - stableSince >= 1500) break;
+      await sleep(100);
+    }
+    if (!stableSince || performance.now() - stableSince < 1500) return null;
+    const src = v.currentSrc || v.src, href = location.href;
+    const valid = () => v.isConnected && document.querySelectorAll('video').length === 1 && document.querySelector('video') === v && (v.currentSrc || v.src) === src && location.href === href;
+    v.pause();
+    // Install the listener before issuing a real seek, including when already at zero.
+    const rewound = await new Promise(resolve => {
+      let done = false;
+      const finish = ok => { if (done) return; done = true; clearTimeout(timeout); v.removeEventListener('seeked', onSeeked); resolve(ok); };
+      const onSeeked = event => finish(event.isTrusted && !v.seeking);
+      const timeout = setTimeout(() => finish(false), 5000);
+      v.addEventListener('seeked', onSeeked);
+      try { v.currentTime = 0; } catch { finish(false); }
+    });
+    if (!rewound) return null;
+    let disturbed = false;
+    const disturb = event => { if (event.target === v) disturbed = true; };
+    for (const type of ['seeking','play','loadstart','emptied']) v.addEventListener(type, disturb);
+    for (let i = 0; i < 5; i++) {
+      await sleep(100);
+      if (!valid() || !v.paused || v.seeking || Math.abs(v.currentTime) > 0.001) disturbed = true;
+    }
+    for (const type of ['seeking','play','loadstart','emptied']) v.removeEventListener(type, disturb);
+    if (disturbed) return null;
+    const samples = [];
+    let interrupted = false, started = false, finished = false, timer, deadline;
+    const played = () => { let n = 0; for (let i=0; i<v.played.length; i++) n += v.played.end(i)-v.played.start(i); return n; };
+    const baseline = { time:v.currentTime, played:played() };
+    const identity = () => v.isConnected && document.querySelectorAll('video').length === 1 && document.querySelector('video') === v && (v.currentSrc || v.src) === src && location.href === href;
+    const sample = (ended = false) => {
+      samples.push({time:v.currentTime, wall:performance.now()/1000, duration:v.duration, rate:v.playbackRate,
+        paused:v.paused, ended, seeking:v.seeking, identity:identity()});
+    };
+    return await new Promise(resolve => {
+      const done = () => {
+        if (finished) return;
+        finished = true; clearInterval(timer); clearTimeout(deadline);
+        for (const type of ['ended','playing','seeking','ratechange','emptied','loadstart','pause']) document.removeEventListener(type, onEvent, true);
+        const ranges = []; for (let i=0; i<v.played.length; i++) ranges.push([v.played.start(i), v.played.end(i)]);
+        resolve({ samples, interrupted, baseline, final:{time:v.currentTime, played:played(), duration:v.duration, ranges} });
+      };
+      const onEvent = event => {
+        if (event.target !== v || !started || finished) return;
+        if (event.type === 'playing') {
+          if (event.isTrusted && !timer) { sample(); timer = setInterval(() => sample(), 250); }
+        } else if (event.type === 'ended') {
+          if (event.isTrusted && v.ended && identity()) { sample(true); done(); }
+        } else if (!(event.type === 'pause' && v.ended) && !(event.type === 'ratechange' && v.playbackRate === rate)) interrupted = true;
+      };
+      for (const type of ['ended','playing','seeking','ratechange','emptied','loadstart','pause']) document.addEventListener(type, onEvent, true);
+      v.muted = true; v.playbackRate = rate;
+      deadline = setTimeout(() => { if (started && !finished) sample(); done(); }, Math.max(0, seconds)*1000);
+      started = true;
+      Promise.resolve(v.play()).catch(() => done());
+    });
+  }, { seconds, rate });
+  const playback = { ...continuousPlaybackEvidence(trace?.samples, trace?.interrupted), samples: trace?.samples, interrupted: Boolean(trace?.interrupted) };
+  let watched = playbackEvidence({start:trace?.baseline?.time, end:trace?.final?.time, played:trace?.final?.played - trace?.baseline?.played});
+  // TimeRanges are a union, so subtracting the old union discards replayed overlap.
+  // Only a continuous, uninterrupted trace plus a range covering it can recover it.
+  if (playback.complete && trace?.final?.ranges?.some(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && start <= playback.start + 0.15 && end >= playback.end - 0.15)) watched = playback.end - playback.start;
+  return {playback, watched, duration: Number.isFinite(trace?.final?.duration) ? Math.round(trace.final.duration) : 0};
+}
+
 export async function browserWatch(bvid, cred, opts = {}) {
   const { seconds = 20, rate = 2, screenshot = false } = opts;
   const t0 = Date.now();
@@ -85,26 +183,7 @@ export async function browserWatch(bvid, cred, opts = {}) {
     });
     await page.waitForSelector('video', { timeout: 20000 });
 
-    // 开始播放（静音 + 倍速）
-    await page.evaluate((r) => {
-      const v = document.querySelector('video');
-      if (!v) return;
-      v.muted = true;
-      v.playbackRate = r;
-      v.play().catch(() => {});
-    }, rate);
-
-    await page.waitForTimeout(seconds * 1000);
-
-    const state = await page.evaluate(() => {
-      const v = document.querySelector('video');
-      if (!v) return null;
-      return {
-        currentTime: Math.round(v.currentTime),
-        duration: Math.round(v.duration || 0),
-        paused: v.paused,
-      };
-    });
+    const { playback, watched, duration } = await watchVideoPage(page, { seconds, rate });
 
     let shot = null;
     if (screenshot) {
@@ -112,11 +191,11 @@ export async function browserWatch(bvid, cred, opts = {}) {
       await page.screenshot({ path: shot }).catch(() => { shot = null; });
     }
 
-    const watched = state?.currentTime || 0;
     return {
       ok: watched > 0,
+      playback,
       watched,
-      duration: state?.duration || 0,
+      duration,
       shot,
       elapsed: Date.now() - t0,
     };
@@ -138,6 +217,8 @@ export async function browserWatch(bvid, cred, opts = {}) {
  * 注意：shadow ban 是账号层面的，网页发也不保证一定公开可见。
  */
 export async function browserComment(bvid, text, cred, opts = {}) {
+  const blocked = biliPrivacyBlock(text, opts?.ownerIds);
+  if (blocked) return blocked;
   const { timeout = 70000, typeDelay = 90 } = opts;
   const t0 = Date.now();
   let ctx = null;

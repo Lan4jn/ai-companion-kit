@@ -11,6 +11,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { isVideoDiary, validBiliFeeling, renderBiliFeeling } from './bili-feeling-memory.js';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -70,6 +71,10 @@ export function gatherTodayContext(dataDir) {
       for (const line of lines) {
         try {
           const item = JSON.parse(line);
+          if (isVideoDiary(item)) {
+            if (item.t && todayKey(new Date(item.t)) === today && validBiliFeeling(item)) todayEvents.push(renderBiliFeeling(item));
+            continue;
+          }
           const itemDate = todayKey(new Date(item.t || Date.now()));
           if (itemDate === today) {
             const act = item.activity || item.details || '';
@@ -641,7 +646,9 @@ export function startDiaryScheduler({ brain, memory, dataDir } = {}) {
   const dir = dataDir || (memory?.dir ? memory.dir : path.join(__dirname, '..', 'data'));
 
   // 每 15 分钟检查一次，如果当前时间在 22:30 ~ 01:30 且今天没写过，则自动动笔写一篇
-  const check = async () => {
+  let stopped = false;
+  let inFlight = null;
+  const runCheck = async () => {
     try {
       const now = new Date();
       const h = now.getHours();
@@ -659,6 +666,18 @@ export function startDiaryScheduler({ brain, memory, dataDir } = {}) {
     }
   };
 
-  setInterval(check, 15 * 60 * 1000);
+  const check = () => {
+    if (stopped || inFlight) return inFlight;
+    const task = runCheck();
+    inFlight = task;
+    task.finally(() => { if (inFlight === task) inFlight = null; });
+    return task;
+  };
+  const timer = setInterval(check, 15 * 60 * 1000);
   console.log('[Diary] 小鱼每日随笔日记系统已装载（每晚 22:30+ 自主沉淀，存放于 data/notebook/日记/）');
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+    return inFlight || Promise.resolve();
+  };
 }

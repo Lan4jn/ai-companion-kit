@@ -5,7 +5,7 @@
  * 核心机制（对齐老爸需求）：
  * 1. 触发主动群聊时，识别感兴趣的话题；
  * 2. 锁定该话题 3 分钟（180 秒）；
- * 3. 3 分钟内根据该话题顺畅跟聊（解除 90 秒常规冷却限制，保持 8~12 秒拟人微冷却）；
+ * 3. 话题相关消息受微冷却、轮数上限及唤醒概率约束，不保证逐条回复；
  * 4. 其他无关话题坚决不理（严格静默过滤）；
  * 5. 3 分钟到期或话题冷场（>60秒无相关发言）后自然退出潜水。
  */
@@ -249,6 +249,9 @@ export class TopicFocusTracker {
 
     // 3. 命中当前话题：检查微冷却与发言上限
     const now = Date.now();
+    // Relevant messages keep the conversation alive even while we listen.
+    lock.lastActiveAt = now;
+    if (msg.userId) lock.participants.add(String(msg.userId));
     if (now - lock.lastBotReplyAt < this.microCooldownMs) {
       // 微冷却中（比如小鱼 5 秒前才刚刚说过一句），给群友留打字反应空间，不秒回抢麦
       return { inLock: true, wake: false, reason: 'topic-micro-cooldown', topic: lock.topic };
@@ -256,13 +259,9 @@ export class TopicFocusTracker {
 
     if (lock.turnsCount >= this.maxTurnsPerFocus) {
       console.log(`[话题专注·轮数达标] 群 ${groupKey} 话题【${lock.topic}】已达 ${lock.turnsCount} 轮发言，小鱼克制闭麦。`);
-      this.locks.delete(groupKey);
-      return { inLock: false, wake: false, reason: 'topic-turns-exhausted' };
+      return { inLock: true, wake: false, reason: 'topic-turns-exhausted', topic: lock.topic };
     }
 
-    // 放行唤醒！突破常规 90 秒长冷却
-    lock.lastActiveAt = now;
-    if (msg.userId) lock.participants.add(String(msg.userId));
     return { inLock: true, wake: true, reason: `topic-focus:${lock.topic}`, topic: lock.topic };
   }
 
